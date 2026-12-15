@@ -14,6 +14,8 @@ from homeassistant.helpers import selector
 from .const import (
     CONF_CLIMATE_MAX,
     CONF_CLIMATE_MIN,
+    CONF_CF_ID,
+    CONF_CF_SECRET,
     CONF_CONNECTION,
     CONF_CONTROLS,
     CONF_HOST,
@@ -22,11 +24,13 @@ from .const import (
     CONF_PASSWORD,
     CONF_PORT,
     CONF_PREFIX,
+    CONF_PROTOCOL,
     CONF_SENSORS,
     CONF_SITE_ID,
     CONF_TLS,
     CONF_TTL,
     CONF_USERNAME,
+    CONF_WS_PATH,
     CONNECTION_LOCAL,
     CONNECTION_REMOTE,
     CONTROL_DOMAINS,
@@ -36,10 +40,13 @@ from .const import (
     DEFAULT_PORT,
     DEFAULT_PREFIX,
     DEFAULT_TTL,
+    DEFAULT_WS_PATH,
     DOMAIN,
+    PROTOCOL_TCP,
+    PROTOCOL_WS,
     SENSOR_DOMAINS,
 )
-from .logic import PREFIX_RE, SITE_ID_RE
+from .logic import PREFIX_RE, SITE_ID_RE, cloudflare_headers
 from .transport import async_test_connection
 
 
@@ -103,6 +110,24 @@ def _remote_schema(defaults: Mapping[str, Any]) -> vol.Schema:
                 )
             ),
             vol.Required(CONF_TLS, default=defaults.get(CONF_TLS, False)): bool,
+            vol.Required(
+                CONF_PROTOCOL, default=defaults.get(CONF_PROTOCOL, PROTOCOL_TCP)
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=[PROTOCOL_TCP, PROTOCOL_WS],
+                    translation_key="protocol",
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            ),
+            vol.Optional(
+                CONF_WS_PATH, default=defaults.get(CONF_WS_PATH, DEFAULT_WS_PATH)
+            ): str,
+            vol.Optional(CONF_CF_ID, default=defaults.get(CONF_CF_ID, "")): str,
+            vol.Optional(
+                CONF_CF_SECRET, default=defaults.get(CONF_CF_SECRET, "")
+            ): selector.TextSelector(
+                selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+            ),
             vol.Optional(
                 CONF_USERNAME, default=defaults.get(CONF_USERNAME, "")
             ): str,
@@ -122,7 +147,25 @@ def _clean_remote(user_input: Mapping[str, Any]) -> dict[str, Any]:
         CONF_TLS: bool(user_input[CONF_TLS]),
         CONF_USERNAME: user_input.get(CONF_USERNAME, "").strip(),
         CONF_PASSWORD: user_input.get(CONF_PASSWORD, ""),
+        CONF_PROTOCOL: user_input.get(CONF_PROTOCOL, PROTOCOL_TCP),
+        CONF_WS_PATH: (user_input.get(CONF_WS_PATH) or DEFAULT_WS_PATH).strip(),
+        CONF_CF_ID: user_input.get(CONF_CF_ID, "").strip(),
+        CONF_CF_SECRET: user_input.get(CONF_CF_SECRET, "").strip(),
     }
+
+
+async def _test_remote(hass: Any, conf: Mapping[str, Any]) -> str | None:
+    return await async_test_connection(
+        hass,
+        conf[CONF_HOST],
+        conf[CONF_PORT],
+        conf[CONF_TLS],
+        conf[CONF_USERNAME] or None,
+        conf[CONF_PASSWORD] or None,
+        websockets=conf[CONF_PROTOCOL] == PROTOCOL_WS,
+        ws_path=conf[CONF_WS_PATH],
+        headers=cloudflare_headers(conf[CONF_CF_ID], conf[CONF_CF_SECRET]),
+    )
 
 
 class WattisBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -188,14 +231,7 @@ class WattisBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             conf = _clean_remote(user_input)
-            error = await async_test_connection(
-                self.hass,
-                conf[CONF_HOST],
-                conf[CONF_PORT],
-                conf[CONF_TLS],
-                conf[CONF_USERNAME] or None,
-                conf[CONF_PASSWORD] or None,
-            )
+            error = await _test_remote(self.hass, conf)
             if error is None:
                 self._data.update(conf)
                 return await self.async_step_entities()
@@ -235,14 +271,7 @@ class WattisBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             conf = _clean_remote(user_input)
-            error = await async_test_connection(
-                self.hass,
-                conf[CONF_HOST],
-                conf[CONF_PORT],
-                conf[CONF_TLS],
-                conf[CONF_USERNAME] or None,
-                conf[CONF_PASSWORD] or None,
-            )
+            error = await _test_remote(self.hass, conf)
             if error is None:
                 return self.async_update_reload_and_abort(
                     entry, data_updates=conf

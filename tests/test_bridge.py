@@ -16,7 +16,7 @@ from pytest_homeassistant_custom_component.common import (
 
 from custom_components.wattis_bridge import WattisBridge
 from custom_components.wattis_bridge.const import DOMAIN
-from custom_components.wattis_bridge.transport import Transport, _topic_matches
+from custom_components.wattis_bridge.transport import RemoteTransport, Transport, _topic_matches
 
 PKG = "custom_components.wattis_bridge"
 BASE = "standort/test"
@@ -449,3 +449,90 @@ async def test_options_flow_per_sensor_intervals(hass: HomeAssistant) -> None:
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["data"]["intervals"] == {"sensor.a": 30}
     assert result["data"]["min_interval"] == 10
+
+
+# --- websocket / cloudflare ---------------------------------------------
+
+
+async def test_remote_transport_websocket_sets_headers(hass: HomeAssistant) -> None:
+    headers = {"CF-Access-Client-Id": "id", "CF-Access-Client-Secret": "secret"}
+    tr = RemoteTransport(
+        hass,
+        client_id="wattis-jan",
+        host="wattis-mqtt.example.cc",
+        port=443,
+        tls=True,
+        username="jan",
+        password="pw",
+        websockets=True,
+        ws_path="/mqtt",
+        headers=headers,
+    )
+    client = MagicMock()
+    with patch("paho.mqtt.client.Client", return_value=client) as ctor:
+        await tr.async_start()
+    assert ctor.call_args.kwargs["transport"] == "websockets"
+    client.ws_set_options.assert_called_once_with(path="/mqtt", headers=headers)
+    client.tls_set_context.assert_called_once()
+    client.connect_async.assert_called_once_with("wattis-mqtt.example.cc", 443, keepalive=30)
+
+
+async def test_remote_transport_tcp_has_no_ws_options(hass: HomeAssistant) -> None:
+    tr = RemoteTransport(
+        hass, client_id="x", host="h", port=1883, tls=False, username=None, password=None
+    )
+    client = MagicMock()
+    with patch("paho.mqtt.client.Client", return_value=client) as ctor:
+        await tr.async_start()
+    assert ctor.call_args.kwargs["transport"] == "tcp"
+    client.ws_set_options.assert_not_called()
+
+
+def test_cloudflare_headers() -> None:
+    from custom_components.wattis_bridge.logic import cloudflare_headers
+
+    assert cloudflare_headers("a", "b") == {
+        "CF-Access-Client-Id": "a",
+        "CF-Access-Client-Secret": "b",
+    }
+    assert cloudflare_headers(" a ", " b ")["CF-Access-Client-Id"] == "a"
+    assert cloudflare_headers("a", "") is None
+    assert cloudflare_headers(None, None) is None
+
+
+async def test_config_flow_remote_websocket_stores_cloudflare(hass: HomeAssistant) -> None:
+    result = await _start_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {"site_id": "jan", "prefix": "standort", "connection": "remote"},
+    )
+    remote = {
+        "host": "wattis-mqtt.example.cc",
+        "port": 443,
+        "tls": True,
+        "protocol": "websockets",
+        "ws_path": "/",
+        "cf_client_id": "abc.access",
+        "cf_client_secret": "xyz",
+        "username": "jan",
+        "password": "pw",
+    }
+    with patch(
+        f"{PKG}.config_flow.async_test_connection", return_value=None
+    ) as test:
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], remote
+        )
+    kwargs = test.call_args.kwargs
+    assert kwargs["websockets"] is True
+    assert kwargs["headers"] == {
+        "CF-Access-Client-Id": "abc.access",
+        "CF-Access-Client-Secret": "xyz",
+    }
+    with patch(f"{PKG}.async_setup_entry", return_value=True):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], ENTITY_INPUT
+        )
+        await hass.async_block_till_done()
+    assert result["data"]["protocol"] == "websockets"
+    assert result["data"]["cf_client_id"] == "abc.access"

@@ -107,9 +107,15 @@ class RemoteTransport(Transport):
         tls: bool,
         username: str | None,
         password: str | None,
+        websockets: bool = False,
+        ws_path: str = "/",
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__()
         self.hass = hass
+        self._websockets = websockets
+        self._ws_path = ws_path or "/"
+        self._headers = headers or None
         self._client_id = client_id
         self._host = host
         self._port = port
@@ -132,7 +138,10 @@ class RemoteTransport(Transport):
             paho.CallbackAPIVersion.VERSION2,
             client_id=self._client_id,
             clean_session=False,
+            transport="websockets" if self._websockets else "tcp",
         )
+        if self._websockets:
+            client.ws_set_options(path=self._ws_path, headers=self._headers)
         if self._username:
             client.username_pw_set(self._username, self._password)
         if self._tls:
@@ -254,6 +263,9 @@ async def async_test_connection(
     tls: bool,
     username: str | None,
     password: str | None,
+    websockets: bool = False,
+    ws_path: str = "/",
+    headers: dict[str, str] | None = None,
 ) -> str | None:
     """Try to connect once; return None on success or an error key."""
     import paho.mqtt.client as paho  # noqa: PLC0415
@@ -262,7 +274,13 @@ async def async_test_connection(
     done = threading.Event()
 
     def _run() -> None:
-        client = paho.Client(paho.CallbackAPIVersion.VERSION2, clean_session=True)
+        client = paho.Client(
+            paho.CallbackAPIVersion.VERSION2,
+            clean_session=True,
+            transport="websockets" if websockets else "tcp",
+        )
+        if websockets:
+            client.ws_set_options(path=ws_path or "/", headers=headers or None)
         if username:
             client.username_pw_set(username, password or None)
         if tls:

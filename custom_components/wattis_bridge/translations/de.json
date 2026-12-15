@@ -21,7 +21,16 @@
           "port": "Port",
           "tls": "TLS verwenden",
           "username": "Benutzer",
-          "password": "Passwort"
+          "password": "Passwort",
+          "protocol": "Protokoll",
+          "ws_path": "WebSocket-Pfad",
+          "cf_client_id": "Cloudflare Client ID (optional)",
+          "cf_client_secret": "Cloudflare Client Secret (optional)"
+        },
+        "data_description": {
+          "protocol": "MQTT (TCP) oder MQTT über WebSocket. Für Cloudflare ohne eigenen Container: WebSocket, Port 443, TLS an.",
+          "ws_path": "Nur bei WebSocket. Standard /.",
+          "cf_client_id": "Nur bei Cloudflare Access (Service-Token). Wird bei WebSocket als Header mitgeschickt."
         }
       },
       "entities": {
@@ -46,7 +55,11 @@
           "port": "Port",
           "tls": "TLS verwenden",
           "username": "Benutzer",
-          "password": "Passwort"
+          "password": "Passwort",
+          "protocol": "Protokoll",
+          "ws_path": "WebSocket-Pfad",
+          "cf_client_id": "Cloudflare Client ID (optional)",
+          "cf_client_secret": "Cloudflare Client Secret (optional)"
         }
       }
     },
@@ -54,7 +67,7 @@
       "invalid_site_id": "Nur Kleinbuchstaben, Ziffern, - und _ (max. 32 Zeichen, nicht mit - oder _ beginnen).",
       "invalid_prefix": "Nur Kleinbuchstaben, Ziffern, -, _ und / erlaubt.",
       "climate_range": "Das Minimum muss kleiner als das Maximum sein.",
-      "cannot_connect": "Keine Verbindung zur Zentrale. Adresse, Port und TLS prüfen.",
+      "cannot_connect": "Keine Verbindung zur Zentrale. Adresse, Port, TLS, Protokoll und ggf. Cloudflare-Token prüfen.",
       "invalid_auth": "Benutzer oder Passwort wurden abgelehnt."
     },
     "abort": {
@@ -94,6 +107,12 @@
       "options": {
         "remote": "Direkt zur Zentrale (URL eintragen)",
         "local": "Über lokales MQTT von Home Assistant (Bridge)"
+      }
+    },
+    "protocol": {
+      "options": {
+        "tcp": "MQTT (TCP)",
+        "websockets": "MQTT über WebSocket"
       }
     }
   }

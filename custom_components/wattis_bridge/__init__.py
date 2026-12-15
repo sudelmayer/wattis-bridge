@@ -18,6 +18,8 @@ from homeassistant.helpers.event import async_call_later, async_track_state_chan
 from .const import (
     CONF_CLIMATE_MAX,
     CONF_CLIMATE_MIN,
+    CONF_CF_ID,
+    CONF_CF_SECRET,
     CONF_CONNECTION,
     CONF_CONTROLS,
     CONF_HOST,
@@ -26,11 +28,13 @@ from .const import (
     CONF_PASSWORD,
     CONF_PORT,
     CONF_PREFIX,
+    CONF_PROTOCOL,
     CONF_SENSORS,
     CONF_SITE_ID,
     CONF_TLS,
     CONF_TTL,
     CONF_USERNAME,
+    CONF_WS_PATH,
     CONNECTION_REMOTE,
     DEFAULT_CLIMATE_MAX,
     DEFAULT_CLIMATE_MIN,
@@ -38,8 +42,16 @@ from .const import (
     DEFAULT_PORT,
     DEFAULT_PREFIX,
     DEFAULT_TTL,
+    DEFAULT_WS_PATH,
+    PROTOCOL_WS,
 )
-from .logic import CommandError, build_alias_map, parse_command, resolve_command
+from .logic import (
+    CommandError,
+    build_alias_map,
+    cloudflare_headers,
+    parse_command,
+    resolve_command,
+)
 from .transport import LocalTransport, RemoteTransport, Transport
 
 _LOGGER = logging.getLogger(__name__)
@@ -61,6 +73,9 @@ def _build_transport(hass: HomeAssistant, entry: ConfigEntry) -> Transport:
             tls=bool(data.get(CONF_TLS, False)),
             username=data.get(CONF_USERNAME),
             password=data.get(CONF_PASSWORD),
+            websockets=data.get(CONF_PROTOCOL) == PROTOCOL_WS,
+            ws_path=data.get(CONF_WS_PATH, DEFAULT_WS_PATH),
+            headers=cloudflare_headers(data.get(CONF_CF_ID), data.get(CONF_CF_SECRET)),
         )
     return LocalTransport(hass)
 

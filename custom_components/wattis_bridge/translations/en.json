@@ -21,7 +21,16 @@
           "port": "Port",
           "tls": "Use TLS",
           "username": "Username",
-          "password": "Password"
+          "password": "Password",
+          "protocol": "Protocol",
+          "ws_path": "WebSocket path",
+          "cf_client_id": "Cloudflare Client ID (optional)",
+          "cf_client_secret": "Cloudflare Client Secret (optional)"
+        },
+        "data_description": {
+          "protocol": "MQTT (TCP) or MQTT over WebSocket. For Cloudflare without your own container: WebSocket, port 443, TLS on.",
+          "ws_path": "WebSocket only. Default /.",
+          "cf_client_id": "Only for Cloudflare Access (service token). Sent as a header with WebSocket."
         }
       },
       "entities": {
@@ -46,7 +55,11 @@
           "port": "Port",
           "tls": "Use TLS",
           "username": "Username",
-          "password": "Password"
+          "password": "Password",
+          "protocol": "Protocol",
+          "ws_path": "WebSocket path",
+          "cf_client_id": "Cloudflare Client ID (optional)",
+          "cf_client_secret": "Cloudflare Client Secret (optional)"
         }
       }
     },
@@ -54,7 +67,7 @@
       "invalid_site_id": "Only lowercase letters, digits, - and _ (max. 32 characters, not starting with - or _).",
       "invalid_prefix": "Only lowercase letters, digits, -, _ and / allowed.",
       "climate_range": "The minimum must be lower than the maximum.",
-      "cannot_connect": "Cannot reach the central broker. Check address, port and TLS.",
+      "cannot_connect": "Cannot reach the central broker. Check address, port, TLS, protocol and, if used, the Cloudflare token.",
       "invalid_auth": "Username or password rejected."
     },
     "abort": {
@@ -94,6 +107,12 @@
       "options": {
         "remote": "Directly to the central broker (enter URL)",
         "local": "Via Home Assistant's local MQTT (bridge)"
+      }
+    },
+    "protocol": {
+      "options": {
+        "tcp": "MQTT (TCP)",
+        "websockets": "MQTT over WebSocket"
       }
     }
   }

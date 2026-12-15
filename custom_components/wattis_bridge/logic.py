@@ -115,3 +115,12 @@ def resolve_command(
         return service, {"temperature": command.value}
 
     return service, {}
+
+
+def cloudflare_headers(client_id: str | None, secret: str | None) -> dict[str, str] | None:
+    """Cloudflare Access service token headers, or None if not both are set."""
+    client_id = (client_id or "").strip()
+    secret = (secret or "").strip()
+    if not client_id or not secret:
+        return None
+    return {"CF-Access-Client-Id": client_id, "CF-Access-Client-Secret": secret}

@@ -24,7 +24,9 @@ Die Einrichtung hat drei Schritte: Standort und Verbindungsart, bei *direkt* die
 | Feld | Bedeutung |
 |---|---|
 | Verbindung | *Direkt zur Zentrale* (eigene MQTT-Verbindung) oder *über lokales MQTT* (Mosquitto-Bridge, siehe unten) |
-| Host, Port, TLS, Benutzer, Passwort | Nur bei *direkt*. Beim Cloudflare-Tunnel die Adresse des lokalen `cloudflared`-Containers (z. B. `192.168.1.20:18830`), bei WireGuard die VPN-Adresse des Brokers |
+| Host, Port, TLS, Benutzer, Passwort | Nur bei *direkt*. Bei WireGuard die VPN-Adresse des Brokers |
+| Protokoll, WebSocket-Pfad | *MQTT (TCP)* oder *MQTT über WebSocket* (Pfad Standard `/`) |
+| Cloudflare Client ID / Secret | Optional, nur bei einem Cloudflare-Tunnel mit Access-Service-Token. Werden bei WebSocket als Header `CF-Access-Client-Id` und `CF-Access-Client-Secret` mitgeschickt |
 | Standort-ID | z. B. `jan`, `rathaus`, `schule` (Kleinbuchstaben, Ziffern, `-`, `_`) |
 | Topic-Präfix | Standard `standort` |
 | Sensoren | `sensor.*` und `binary_sensor.*`, die veröffentlicht werden |
@@ -34,6 +36,15 @@ Die Einrichtung hat drei Schritte: Standort und Verbindungsart, bei *direkt* die
 | Solltemperatur min/max | Grenzen für `climate` (Standard 15 bis 24 °C) |
 
 Die Auswahl und die Intervalle lassen sich später unter *Konfigurieren* ändern. Adresse oder Login der Zentrale ändert man über *Neu konfigurieren* im Menü der Integration.
+
+## Cloudflare-Tunnel ohne eigenen Container
+
+Der Broker bietet zusätzlich einen WebSocket-Listener an, und die Tunnel-Route zeigt per HTTP darauf. Am Standort wird dann nichts außer der Integration gebraucht.
+
+- Broker (`mosquitto.conf`): `listener 9001` und `protocol websockets` (hinter dem Tunnel ohne TLS, das macht Cloudflare).
+- Tunnel-Route: `https://<host>` → `http://mosquitto:9001`. Dazu eine Access-Anwendung mit Service-Auth-Richtlinie für den Service-Token.
+- Integration: Host `<host>`, Port `443`, TLS an, Protokoll *MQTT über WebSocket*, Client ID und Secret des Service-Tokens, dazu der MQTT-Login. Das Secret liegt im Config-Speicher von HA und damit auch in HA-Backups.
+- Ein falscher Token und ein falsches MQTT-Passwort melden beide "keine Verbindung". Dann zuerst den Token prüfen.
 
 ## Verbindungsarten
 
@@ -129,4 +140,4 @@ pytest
 
 Die Befehlslogik steht in `logic.py` ohne HA-Abhängigkeit, die Tests dazu laufen auch ohne HA.
 
-Getestet: 74 Tests mit gemocktem MQTT, dazu ein Lauf der direkten Verbindung gegen einen echten Broker (Veröffentlichen, Befehl empfangen, Verbindungstest).
+Getestet: 78 Tests mit gemocktem MQTT, dazu ein Lauf der direkten Verbindung gegen einen echten Broker (Veröffentlichen, Befehl empfangen, Verbindungstest).
