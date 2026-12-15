@@ -1,0 +1,289 @@
+"""WattIs Bridge: publish selected sensors and accept whitelisted commands via MQTT."""
+
+from __future__ import annotations
+
+from functools import partial
+import json
+import logging
+import math
+import time
+from typing import Any
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import CALLBACK_TYPE, Event, EventStateChangedData, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
+
+from .const import (
+    CONF_CLIMATE_MAX,
+    CONF_CLIMATE_MIN,
+    CONF_CONNECTION,
+    CONF_CONTROLS,
+    CONF_HOST,
+    CONF_INTERVALS,
+    CONF_MIN_INTERVAL,
+    CONF_PASSWORD,
+    CONF_PORT,
+    CONF_PREFIX,
+    CONF_SENSORS,
+    CONF_SITE_ID,
+    CONF_TLS,
+    CONF_TTL,
+    CONF_USERNAME,
+    CONNECTION_REMOTE,
+    DEFAULT_CLIMATE_MAX,
+    DEFAULT_CLIMATE_MIN,
+    DEFAULT_MIN_INTERVAL,
+    DEFAULT_PORT,
+    DEFAULT_PREFIX,
+    DEFAULT_TTL,
+)
+from .logic import CommandError, build_alias_map, parse_command, resolve_command
+from .transport import LocalTransport, RemoteTransport, Transport
+
+_LOGGER = logging.getLogger(__name__)
+
+type WattisConfigEntry = ConfigEntry[WattisBridge]
+
+_UNUSABLE = (STATE_UNKNOWN, STATE_UNAVAILABLE)
+
+
+def _build_transport(hass: HomeAssistant, entry: ConfigEntry) -> Transport:
+    """Pick the transport configured for this entry."""
+    data = entry.data
+    if data.get(CONF_CONNECTION) == CONNECTION_REMOTE:
+        return RemoteTransport(
+            hass,
+            client_id=f"wattis-{data[CONF_SITE_ID]}",
+            host=data[CONF_HOST],
+            port=int(data.get(CONF_PORT, DEFAULT_PORT)),
+            tls=bool(data.get(CONF_TLS, False)),
+            username=data.get(CONF_USERNAME),
+            password=data.get(CONF_PASSWORD),
+        )
+    return LocalTransport(hass)
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: WattisConfigEntry) -> bool:
+    """Set up the bridge from a config entry."""
+    bridge = WattisBridge(hass, entry, _build_transport(hass, entry))
+    await bridge.async_start()
+    entry.runtime_data = bridge
+    entry.async_on_unload(entry.add_update_listener(_async_reload))
+    return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: WattisConfigEntry) -> bool:
+    """Unload the config entry."""
+    await entry.runtime_data.async_stop()
+    return True
+
+
+async def _async_reload(hass: HomeAssistant, entry: WattisConfigEntry) -> None:
+    """Reload after options changed."""
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
+class WattisBridge:
+    """Publishes sensor values and handles commands for whitelisted entities."""
+
+    def __init__(
+        self, hass: HomeAssistant, entry: ConfigEntry, transport: Transport
+    ) -> None:
+        conf: dict[str, Any] = {**entry.data, **entry.options}
+        self.hass = hass
+        self.transport = transport
+        site_id: str = entry.data[CONF_SITE_ID]
+        prefix: str = entry.data.get(CONF_PREFIX, DEFAULT_PREFIX)
+        self.base = f"{prefix}/{site_id}"
+
+        self.sensors = build_alias_map(conf.get(CONF_SENSORS, []))
+        self.controls = build_alias_map(conf.get(CONF_CONTROLS, []))
+        self._sensor_alias = {eid: alias for alias, eid in self.sensors.items()}
+        self._control_alias = {eid: alias for alias, eid in self.controls.items()}
+
+        self.ttl = float(conf.get(CONF_TTL, DEFAULT_TTL))
+        self.min_interval = float(conf.get(CONF_MIN_INTERVAL, DEFAULT_MIN_INTERVAL))
+        self._intervals: dict[str, float] = {
+            eid: float(value)
+            for eid, value in (conf.get(CONF_INTERVALS) or {}).items()
+            if eid in self._sensor_alias
+        }
+        self.climate_min = float(conf.get(CONF_CLIMATE_MIN, DEFAULT_CLIMATE_MIN))
+        self.climate_max = float(conf.get(CONF_CLIMATE_MAX, DEFAULT_CLIMATE_MAX))
+
+        self._last: dict[str, float] = {}
+        self._pending: dict[str, CALLBACK_TYPE] = {}
+        self._unsub_cmd: CALLBACK_TYPE | None = None
+        self._unsub_state: CALLBACK_TYPE | None = None
+
+    def interval_for(self, entity_id: str) -> float:
+        """Minimum seconds between two publishes of this sensor."""
+        return self._intervals.get(entity_id, self.min_interval)
+
+    async def async_start(self) -> None:
+        """Connect, subscribe to commands and state changes, publish current values."""
+        self.transport.will(
+            f"{self.base}/status", json.dumps({"online": False, "ts": int(time.time())})
+        )
+        self.transport.on_connected = self._publish_all
+        await self.transport.async_start()
+
+        self._unsub_cmd = await self.transport.async_subscribe(
+            f"{self.base}/cmd/+", self._handle_command, 1
+        )
+        tracked = [*self._sensor_alias, *self._control_alias]
+        if tracked:
+            self._unsub_state = async_track_state_change_event(
+                self.hass, tracked, self._handle_state_event
+            )
+        # A remote transport announces itself once the connection is up
+        if not isinstance(self.transport, RemoteTransport):
+            await self._publish_all()
+
+    async def async_stop(self) -> None:
+        """Cancel subscriptions and pending timers, go offline cleanly."""
+        for cancel in self._pending.values():
+            cancel()
+        self._pending.clear()
+        if self._unsub_state:
+            self._unsub_state()
+            self._unsub_state = None
+        if self._unsub_cmd:
+            self._unsub_cmd()
+            self._unsub_cmd = None
+        await self._publish(
+            f"{self.base}/status", {"online": False, "ts": int(time.time())}, True
+        )
+        self.transport.async_stop()
+
+    async def _publish_all(self) -> None:
+        """Status, descriptions and current values (start and every reconnect)."""
+        await self._publish(
+            f"{self.base}/status", {"online": True, "ts": int(time.time())}, True
+        )
+        for entity_id in self._sensor_alias:
+            await self._publish_meta(entity_id, self._sensor_alias[entity_id])
+            await self._publish_sensor(entity_id)
+        for entity_id in self._control_alias:
+            await self._publish_meta(entity_id, self._control_alias[entity_id])
+            await self._publish_control_state(entity_id)
+
+    # --- outgoing -----------------------------------------------------
+
+    async def _publish(self, topic: str, payload: dict[str, Any], retain: bool) -> None:
+        await self.transport.async_publish(topic, json.dumps(payload), 1, retain)
+
+    @callback
+    def _handle_state_event(self, event: Event[EventStateChangedData]) -> None:
+        entity_id = event.data["entity_id"]
+        if entity_id in self._sensor_alias:
+            self._queue_sensor(entity_id)
+        elif entity_id in self._control_alias:
+            self.hass.async_create_task(self._publish_control_state(entity_id))
+
+    @callback
+    def _queue_sensor(self, entity_id: str) -> None:
+        """Publish now, or once the minimum interval has passed."""
+        wait = self.interval_for(entity_id) - (
+            time.monotonic() - self._last.get(entity_id, -math.inf)
+        )
+        if wait <= 0:
+            self.hass.async_create_task(self._publish_sensor(entity_id))
+        elif entity_id not in self._pending:
+            self._pending[entity_id] = async_call_later(
+                self.hass, wait, partial(self._flush_sensor, entity_id)
+            )
+
+    @callback
+    def _flush_sensor(self, entity_id: str, _now: Any) -> None:
+        self._pending.pop(entity_id, None)
+        self.hass.async_create_task(self._publish_sensor(entity_id))
+
+    async def _publish_meta(self, entity_id: str, alias: str) -> None:
+        """Retained description so a central instance can build entities."""
+        state = self.hass.states.get(entity_id)
+        attrs = state.attributes if state else {}
+        domain = entity_id.split(".", 1)[0]
+        payload = {
+            "domain": domain,
+            "kind": "sensor" if entity_id in self._sensor_alias else "control",
+            "name": attrs.get("friendly_name", alias),
+            "unit": attrs.get("unit_of_measurement"),
+            "device_class": attrs.get("device_class"),
+            "state_class": attrs.get("state_class"),
+        }
+        await self._publish(f"{self.base}/meta/{alias}", payload, True)
+
+    async def _publish_sensor(self, entity_id: str) -> None:
+        state = self.hass.states.get(entity_id)
+        if state is None or state.state in _UNUSABLE:
+            return
+        self._last[entity_id] = time.monotonic()
+        value: Any = state.state
+        try:
+            value = float(state.state)
+        except ValueError:
+            pass
+        await self._publish(
+            f"{self.base}/energie/{self._sensor_alias[entity_id]}",
+            {
+                "value": value,
+                "unit": state.attributes.get("unit_of_measurement"),
+                "ts": int(time.time()),
+            },
+            retain=True,
+        )
+
+    async def _publish_control_state(self, entity_id: str) -> None:
+        state = self.hass.states.get(entity_id)
+        if state is None:
+            return
+        payload: dict[str, Any] = {"state": state.state, "ts": int(time.time())}
+        if entity_id.startswith("climate."):
+            payload["temperature"] = state.attributes.get("temperature")
+            payload["current_temperature"] = state.attributes.get("current_temperature")
+        await self._publish(
+            f"{self.base}/state/{self._control_alias[entity_id]}", payload, retain=True
+        )
+
+    async def _ack(self, alias: str, ok: bool, **extra: Any) -> None:
+        await self._publish(
+            f"{self.base}/ack/{alias}",
+            {"ok": ok, "ts": int(time.time()), **extra},
+            retain=False,
+        )
+
+    # --- incoming -----------------------------------------------------
+
+    async def _handle_command(self, topic: str, payload: str, retain: bool) -> None:
+        alias = topic.rsplit("/", 1)[-1]
+        cmd_name: str | None = None
+        try:
+            if retain:
+                raise CommandError("retained_ignored")
+            entity_id = self.controls.get(alias)
+            if entity_id is None:
+                raise CommandError("unknown_alias")
+            command = parse_command(payload, time.time(), self.ttl)
+            cmd_name = command.cmd
+            domain = entity_id.split(".", 1)[0]
+            service, data = resolve_command(
+                domain, command, self.climate_min, self.climate_max
+            )
+            if self.hass.states.get(entity_id) is None:
+                raise CommandError("entity_missing")
+            await self.hass.services.async_call(
+                domain, service, {"entity_id": entity_id, **data}, blocking=True
+            )
+        except CommandError as err:
+            _LOGGER.warning("Command for %s rejected: %s", alias, err.reason)
+            await self._ack(alias, False, cmd=cmd_name, reason=err.reason)
+            return
+        except HomeAssistantError as err:
+            _LOGGER.warning("Command for %s failed: %s", alias, err)
+            await self._ack(alias, False, cmd=cmd_name, reason="service_error")
+            return
+        _LOGGER.debug("Command %s for %s executed", cmd_name, alias)
+        await self._ack(alias, True, cmd=cmd_name)

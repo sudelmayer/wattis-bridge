@@ -1,0 +1,451 @@
+"""Integration-level tests with a mocked MQTT layer."""
+
+from datetime import timedelta
+import json
+import time
+from unittest.mock import MagicMock, patch
+
+from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+    async_mock_service,
+)
+
+from custom_components.wattis_bridge import WattisBridge
+from custom_components.wattis_bridge.const import DOMAIN
+from custom_components.wattis_bridge.transport import Transport, _topic_matches
+
+PKG = "custom_components.wattis_bridge"
+BASE = "standort/test"
+
+
+def make_entry(**options):
+    opts = {
+        "sensors": ["sensor.power_total"],
+        "controls": ["light.buero_lampe", "switch.steckdose", "climate.buero"],
+        "ttl": 60,
+        "min_interval": 10,
+        "climate_min": 15.0,
+        "climate_max": 24.0,
+    }
+    opts.update(options)
+    return MockConfigEntry(
+        domain=DOMAIN,
+        data={"site_id": "test", "prefix": "standort"},
+        options=opts,
+    )
+
+
+class FakeTransport(Transport):
+    """Records everything the bridge sends; no network."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sent: list[tuple[str, str, int, bool]] = []
+        self.subs: dict[str, object] = {}
+        self.unsub = MagicMock()
+        self.stopped = False
+        self.will_set: tuple[str, str] | None = None
+
+    async def async_start(self) -> None:
+        return None
+
+    async def async_publish(self, topic, payload, qos, retain) -> None:
+        self.sent.append((topic, payload, qos, retain))
+
+    async def async_subscribe(self, topic, handler, qos):
+        self.subs[topic] = handler
+        return self.unsub
+
+    def async_stop(self) -> None:
+        self.stopped = True
+
+    def will(self, topic, payload) -> None:
+        self.will_set = (topic, payload)
+
+
+def published(transport):
+    """Return [(topic, payload dict, retain)] of what was sent."""
+    return [(t, json.loads(p), r) for t, p, _q, r in transport.sent]
+
+
+async def start_bridge(hass: HomeAssistant, entry):
+    entry.add_to_hass(hass)
+    transport = FakeTransport()
+    bridge = WattisBridge(hass, entry, transport)
+    await bridge.async_start()
+    return bridge, transport
+
+
+def msg(alias, payload, retain=False):
+    return (f"{BASE}/cmd/{alias}", payload, retain)
+
+
+def cmd(name, **extra):
+    return json.dumps({"cmd": name, "ts": int(time.time()), **extra})
+
+
+async def test_initial_publish_and_subscription(hass: HomeAssistant) -> None:
+    hass.states.async_set(
+        "sensor.power_total",
+        "123.4",
+        {"unit_of_measurement": "W", "friendly_name": "Gesamt", "device_class": "power"},
+    )
+    hass.states.async_set("light.buero_lampe", "off")
+    bridge, tr = await start_bridge(hass, make_entry())
+    try:
+        assert f"{BASE}/cmd/+" in tr.subs
+        sent = {t: (p, r) for t, p, r in published(tr)}
+        payload, retain = sent[f"{BASE}/energie/power_total"]
+        assert payload["value"] == 123.4
+        assert payload["unit"] == "W"
+        assert retain is True
+        assert sent[f"{BASE}/state/buero_lampe"][0]["state"] == "off"
+        assert sent[f"{BASE}/status"][0]["online"] is True
+        meta = sent[f"{BASE}/meta/power_total"][0]
+        assert meta["kind"] == "sensor"
+        assert meta["name"] == "Gesamt"
+        assert meta["device_class"] == "power"
+        assert sent[f"{BASE}/meta/buero_lampe"][0]["kind"] == "control"
+        assert json.loads(tr.will_set[1])["online"] is False
+        assert tr.will_set[0] == f"{BASE}/status"
+    finally:
+        await bridge.async_stop()
+
+
+async def test_sensor_throttling_sends_latest_value_later(hass: HomeAssistant) -> None:
+    hass.states.async_set("sensor.power_total", "1", {"unit_of_measurement": "W"})
+    bridge, tr = await start_bridge(hass, make_entry())
+    try:
+        tr.sent.clear()
+        hass.states.async_set("sensor.power_total", "2", {"unit_of_measurement": "W"})
+        hass.states.async_set("sensor.power_total", "3", {"unit_of_measurement": "W"})
+        await hass.async_block_till_done()
+        assert tr.sent == []  # inside min interval
+
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=11))
+        await hass.async_block_till_done()
+        values = [p["value"] for _, p, _ in published(tr)]
+        assert values == [3.0]  # only the latest, once
+    finally:
+        await bridge.async_stop()
+
+
+async def test_per_sensor_interval_overrides_default(hass: HomeAssistant) -> None:
+    hass.states.async_set("sensor.power_total", "1", {"unit_of_measurement": "W"})
+    hass.states.async_set("sensor.strom_zaehler", "5", {"unit_of_measurement": "kWh"})
+    entry = make_entry(
+        sensors=["sensor.power_total", "sensor.strom_zaehler"],
+        intervals={"sensor.power_total": 60},
+    )
+    bridge, tr = await start_bridge(hass, entry)
+    try:
+        assert bridge.interval_for("sensor.power_total") == 60
+        assert bridge.interval_for("sensor.strom_zaehler") == 10  # default
+        tr.sent.clear()
+        hass.states.async_set("sensor.power_total", "2", {"unit_of_measurement": "W"})
+        hass.states.async_set("sensor.strom_zaehler", "6", {"unit_of_measurement": "kWh"})
+        await hass.async_block_till_done()
+
+        # after 11 s only the sensor with the 10 s default is flushed
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=11))
+        await hass.async_block_till_done()
+        assert [t for t, _, _ in published(tr)] == [f"{BASE}/energie/strom_zaehler"]
+
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=61))
+        await hass.async_block_till_done()
+        assert f"{BASE}/energie/power_total" in [t for t, _, _ in published(tr)]
+    finally:
+        await bridge.async_stop()
+
+
+async def test_zero_interval_publishes_every_change(hass: HomeAssistant) -> None:
+    hass.states.async_set("sensor.power_total", "1")
+    bridge, tr = await start_bridge(
+        hass, make_entry(intervals={"sensor.power_total": 0})
+    )
+    try:
+        tr.sent.clear()
+        hass.states.async_set("sensor.power_total", "2")
+        await hass.async_block_till_done()
+        hass.states.async_set("sensor.power_total", "3")
+        await hass.async_block_till_done()
+        assert [p["value"] for _, p, _ in published(tr)] == [2.0, 3.0]
+    finally:
+        await bridge.async_stop()
+
+
+async def test_unavailable_sensor_not_published(hass: HomeAssistant) -> None:
+    hass.states.async_set("sensor.power_total", "unavailable")
+    bridge, tr = await start_bridge(hass, make_entry())
+    try:
+        topics = [t for t, _, _ in published(tr)]
+        assert f"{BASE}/energie/power_total" not in topics
+    finally:
+        await bridge.async_stop()
+
+
+async def test_reconnect_republishes_everything(hass: HomeAssistant) -> None:
+    hass.states.async_set("sensor.power_total", "7", {"unit_of_measurement": "W"})
+    bridge, tr = await start_bridge(hass, make_entry())
+    try:
+        tr.sent.clear()
+        await tr.on_connected()
+        topics = [t for t, _, _ in published(tr)]
+        assert f"{BASE}/status" in topics
+        assert f"{BASE}/energie/power_total" in topics
+        assert f"{BASE}/meta/power_total" in topics
+    finally:
+        await bridge.async_stop()
+
+
+async def test_light_command_executed_and_acked(hass: HomeAssistant) -> None:
+    hass.states.async_set("light.buero_lampe", "off")
+    calls = async_mock_service(hass, "light", "turn_on")
+    bridge, tr = await start_bridge(hass, make_entry())
+    try:
+        tr.sent.clear()
+        await bridge._handle_command(*msg("buero_lampe", cmd("on")))
+        assert len(calls) == 1
+        assert calls[0].data == {"entity_id": "light.buero_lampe"}
+        topic, payload, retain = published(tr)[-1]
+        assert topic == f"{BASE}/ack/buero_lampe"
+        assert payload["ok"] is True
+        assert retain is False
+    finally:
+        await bridge.async_stop()
+
+
+async def _assert_rejected(hass, message, reason, services=()):
+    hass.states.async_set("light.buero_lampe", "off")
+    hass.states.async_set("lock.haustuer", "locked")
+    calls = [async_mock_service(hass, d, s) for d, s in services]
+    bridge, tr = await start_bridge(hass, make_entry())
+    try:
+        tr.sent.clear()
+        await bridge._handle_command(*message)
+        assert all(len(c) == 0 for c in calls)
+        _, payload, _ = published(tr)[-1]
+        assert payload["ok"] is False
+        assert payload["reason"] == reason
+    finally:
+        await bridge.async_stop()
+
+
+async def test_expired_command_rejected(hass: HomeAssistant) -> None:
+    old = json.dumps({"cmd": "on", "ts": int(time.time()) - 600})
+    await _assert_rejected(
+        hass, msg("buero_lampe", old), "ts_out_of_range", [("light", "turn_on")]
+    )
+
+
+async def test_retained_command_rejected(hass: HomeAssistant) -> None:
+    await _assert_rejected(
+        hass,
+        msg("buero_lampe", cmd("on"), retain=True),
+        "retained_ignored",
+        [("light", "turn_on")],
+    )
+
+
+async def test_entity_not_on_whitelist_rejected(hass: HomeAssistant) -> None:
+    # lock.haustuer exists in HA but is not selected: alias is unknown
+    await _assert_rejected(
+        hass, msg("haustuer", cmd("on")), "unknown_alias", [("lock", "unlock")]
+    )
+
+
+async def test_command_not_allowed_for_domain(hass: HomeAssistant) -> None:
+    await _assert_rejected(
+        hass,
+        msg("buero_lampe", cmd("set_temperature", value=20)),
+        "cmd_not_allowed",
+        [("light", "turn_on")],
+    )
+
+
+async def test_invalid_json_rejected(hass: HomeAssistant) -> None:
+    await _assert_rejected(
+        hass, msg("buero_lampe", "on"), "invalid_json", [("light", "turn_on")]
+    )
+
+
+async def test_climate_within_and_outside_limits(hass: HomeAssistant) -> None:
+    hass.states.async_set("climate.buero", "heat", {"temperature": 20})
+    calls = async_mock_service(hass, "climate", "set_temperature")
+    bridge, tr = await start_bridge(hass, make_entry())
+    try:
+        tr.sent.clear()
+        await bridge._handle_command(*msg("buero", cmd("set_temperature", value=21.5)))
+        assert len(calls) == 1
+        assert calls[0].data == {"entity_id": "climate.buero", "temperature": 21.5}
+
+        await bridge._handle_command(*msg("buero", cmd("set_temperature", value=30)))
+        assert len(calls) == 1  # rejected, no second call
+        _, payload, _ = published(tr)[-1]
+        assert payload["ok"] is False
+        assert payload["reason"] == "out_of_range"
+    finally:
+        await bridge.async_stop()
+
+
+async def test_stop_unsubscribes_and_goes_offline(hass: HomeAssistant) -> None:
+    hass.states.async_set("sensor.power_total", "1")
+    bridge, tr = await start_bridge(hass, make_entry())
+    tr.sent.clear()
+    await bridge.async_stop()
+    tr.unsub.assert_called()
+    assert tr.stopped
+    topic, payload, retain = published(tr)[-1]
+    assert topic == f"{BASE}/status"
+    assert payload["online"] is False
+    assert retain is True
+
+
+def test_topic_matching() -> None:
+    assert _topic_matches("standort/jan/cmd/+", "standort/jan/cmd/lampe")
+    assert not _topic_matches("standort/jan/cmd/+", "standort/jan/cmd/a/b")
+    assert not _topic_matches("standort/jan/cmd/+", "standort/olli/cmd/lampe")
+    assert _topic_matches("standort/#", "standort/jan/energie/x")
+    assert not _topic_matches("standort/jan/cmd/+", "standort/jan/cmd")
+
+
+# --- config flow ------------------------------------------------------
+
+ENTITY_INPUT = {
+    "sensors": ["sensor.power_total"],
+    "controls": ["light.buero_lampe"],
+    "ttl": 60,
+    "min_interval": 10,
+    "climate_min": 15,
+    "climate_max": 24,
+}
+
+
+async def _start_flow(hass):
+    with patch("homeassistant.config_entries.async_process_deps_reqs"):
+        return await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": "user"}
+        )
+
+
+async def test_config_flow_local(hass: HomeAssistant) -> None:
+    result = await _start_flow(hass)
+    assert result["type"] is FlowResultType.FORM
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {"site_id": "Jan", "prefix": "standort", "connection": "local"},
+    )
+    assert result["step_id"] == "entities"
+    with patch(f"{PKG}.async_setup_entry", return_value=True):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], ENTITY_INPUT
+        )
+        await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"] == {
+        "site_id": "jan",
+        "prefix": "standort",
+        "connection": "local",
+    }
+    assert result["options"]["controls"] == ["light.buero_lampe"]
+    assert result["options"]["ttl"] == 60
+
+
+async def test_config_flow_remote_ok(hass: HomeAssistant) -> None:
+    result = await _start_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {"site_id": "jan", "prefix": "standort", "connection": "remote"},
+    )
+    assert result["step_id"] == "remote"
+    remote = {
+        "host": "192.168.1.20",
+        "port": 18830,
+        "tls": False,
+        "username": "jan",
+        "password": "geheim",
+    }
+    with patch(f"{PKG}.config_flow.async_test_connection", return_value=None):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], remote
+        )
+    assert result["step_id"] == "entities"
+    with patch(f"{PKG}.async_setup_entry", return_value=True):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], ENTITY_INPUT
+        )
+        await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"]["connection"] == "remote"
+    assert result["data"]["host"] == "192.168.1.20"
+    assert result["data"]["port"] == 18830
+    assert result["data"]["password"] == "geheim"
+
+
+async def test_config_flow_remote_errors_keep_form(hass: HomeAssistant) -> None:
+    result = await _start_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {"site_id": "jan", "prefix": "standort", "connection": "remote"},
+    )
+    remote = {"host": "x", "port": 1883, "tls": False, "username": "", "password": ""}
+    for error in ("cannot_connect", "invalid_auth"):
+        with patch(f"{PKG}.config_flow.async_test_connection", return_value=error):
+            bad = await hass.config_entries.flow.async_configure(
+                result["flow_id"], remote
+            )
+        assert bad["step_id"] == "remote"
+        assert bad["errors"] == {"base": error}
+
+
+async def test_config_flow_rejects_bad_site_id(hass: HomeAssistant) -> None:
+    result = await _start_flow(hass)
+    bad = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {"site_id": "bad id!", "prefix": "standort", "connection": "local"},
+    )
+    assert bad["errors"] == {"site_id": "invalid_site_id"}
+
+
+async def test_config_flow_rejects_climate_range(hass: HomeAssistant) -> None:
+    result = await _start_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {"site_id": "ok", "prefix": "standort", "connection": "local"},
+    )
+    bad = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {**ENTITY_INPUT, "climate_min": 25}
+    )
+    assert bad["errors"] == {"base": "climate_range"}
+
+
+async def test_options_flow_per_sensor_intervals(hass: HomeAssistant) -> None:
+    entry = make_entry(sensors=["sensor.a", "sensor.b"])
+    entry.add_to_hass(hass)
+    with patch(f"{PKG}.async_setup_entry", return_value=True):
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        assert result["step_id"] == "init"
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {
+                "sensors": ["sensor.a", "sensor.b"],
+                "controls": [],
+                "ttl": 60,
+                "min_interval": 10,
+                "climate_min": 15,
+                "climate_max": 24,
+            },
+        )
+        assert result["step_id"] == "intervals"
+        # only sensor.a gets its own interval, sensor.b stays on default
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"sensor.a": 30}
+        )
+        await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"]["intervals"] == {"sensor.a": 30}
+    assert result["data"]["min_interval"] == 10

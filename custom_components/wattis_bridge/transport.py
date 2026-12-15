@@ -1,0 +1,295 @@
+"""MQTT transports: HA's local MQTT or a direct connection to the central broker."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+import asyncio
+from collections.abc import Awaitable, Callable
+import logging
+import ssl
+import threading
+from typing import Any
+
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+
+_LOGGER = logging.getLogger(__name__)
+
+# (topic, payload, retain)
+MessageHandler = Callable[[str, str, bool], Awaitable[None]]
+
+MAX_QUEUED = 500
+CONNECT_TIMEOUT = 8
+
+
+class Transport(ABC):
+    """Common interface used by the bridge."""
+
+    def __init__(self) -> None:
+        self.on_connected: Callable[[], Awaitable[None]] | None = None
+
+    @abstractmethod
+    async def async_start(self) -> None:
+        """Connect (or wait for the local client)."""
+
+    @abstractmethod
+    async def async_publish(
+        self, topic: str, payload: str, qos: int, retain: bool
+    ) -> None:
+        """Publish a message."""
+
+    @abstractmethod
+    async def async_subscribe(
+        self, topic: str, handler: MessageHandler, qos: int
+    ) -> CALLBACK_TYPE:
+        """Subscribe; returns an unsubscribe callback."""
+
+    @abstractmethod
+    def async_stop(self) -> None:
+        """Disconnect and release resources."""
+
+    def will(self, topic: str, payload: str) -> None:
+        """Set a last-will message (remote transport only)."""
+
+
+class LocalTransport(Transport):
+    """Uses the MQTT integration of Home Assistant."""
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        super().__init__()
+        self.hass = hass
+
+    async def async_start(self) -> None:
+        from homeassistant.components import mqtt  # noqa: PLC0415
+        from homeassistant.exceptions import ConfigEntryNotReady  # noqa: PLC0415
+
+        if not await mqtt.async_wait_for_mqtt_client(self.hass):
+            raise ConfigEntryNotReady("MQTT integration is not available")
+
+    async def async_publish(
+        self, topic: str, payload: str, qos: int, retain: bool
+    ) -> None:
+        from homeassistant.components import mqtt  # noqa: PLC0415
+
+        try:
+            await mqtt.async_publish(self.hass, topic, payload, qos, retain)
+        except HomeAssistantError as err:
+            _LOGGER.warning("Publishing to %s failed: %s", topic, err)
+
+    async def async_subscribe(
+        self, topic: str, handler: MessageHandler, qos: int
+    ) -> CALLBACK_TYPE:
+        from homeassistant.components import mqtt  # noqa: PLC0415
+
+        async def _adapter(msg: Any) -> None:
+            payload = msg.payload
+            if isinstance(payload, bytes):
+                payload = payload.decode("utf-8", errors="replace")
+            await handler(msg.topic, payload, bool(msg.retain))
+
+        return await mqtt.async_subscribe(self.hass, topic, _adapter, qos)
+
+    @callback
+    def async_stop(self) -> None:
+        """Nothing to release; subscriptions are removed by the caller."""
+
+
+class RemoteTransport(Transport):
+    """Own paho client connected straight to the central broker."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        *,
+        client_id: str,
+        host: str,
+        port: int,
+        tls: bool,
+        username: str | None,
+        password: str | None,
+    ) -> None:
+        super().__init__()
+        self.hass = hass
+        self._client_id = client_id
+        self._host = host
+        self._port = port
+        self._tls = tls
+        self._username = username or None
+        self._password = password or None
+        self._client: Any = None
+        self._subs: dict[str, tuple[MessageHandler, int]] = {}
+        self._will: tuple[str, str] | None = None
+        self._connected = threading.Event()
+        self._stopped = False
+
+    def will(self, topic: str, payload: str) -> None:
+        self._will = (topic, payload)
+
+    async def async_start(self) -> None:
+        import paho.mqtt.client as paho  # noqa: PLC0415
+
+        client = paho.Client(
+            paho.CallbackAPIVersion.VERSION2,
+            client_id=self._client_id,
+            clean_session=False,
+        )
+        if self._username:
+            client.username_pw_set(self._username, self._password)
+        if self._tls:
+            context = await self.hass.async_add_executor_job(
+                ssl.create_default_context
+            )
+            client.tls_set_context(context)
+        if self._will:
+            client.will_set(self._will[0], self._will[1], qos=1, retain=True)
+        client.max_queued_messages_set(MAX_QUEUED)
+        client.reconnect_delay_set(min_delay=1, max_delay=60)
+        client.on_connect = self._on_connect
+        client.on_disconnect = self._on_disconnect
+        client.on_message = self._on_message
+        self._client = client
+        # connect_async + loop thread: never blocks HA, retries on its own
+        client.connect_async(self._host, self._port, keepalive=30)
+        client.loop_start()
+
+    # --- paho thread callbacks ---------------------------------------
+
+    def _on_connect(
+        self, client: Any, _userdata: Any, _flags: Any, reason_code: Any, _props: Any
+    ) -> None:
+        if reason_code.is_failure:
+            _LOGGER.warning("Central broker refused connection: %s", reason_code)
+            return
+        _LOGGER.info("Connected to central broker %s:%s", self._host, self._port)
+        self._connected.set()
+        for topic, (_handler, qos) in self._subs.items():
+            client.subscribe(topic, qos)
+        if self.on_connected is not None and not self._stopped:
+            self.hass.loop.call_soon_threadsafe(self._schedule_connected)
+
+    def _on_disconnect(
+        self, _client: Any, _userdata: Any, _flags: Any, reason_code: Any, _props: Any
+    ) -> None:
+        self._connected.clear()
+        if not self._stopped:
+            _LOGGER.warning("Lost connection to central broker: %s", reason_code)
+
+    def _on_message(self, _client: Any, _userdata: Any, message: Any) -> None:
+        if not self._stopped:
+            self.hass.loop.call_soon_threadsafe(self._schedule_message, message)
+
+    # --- event loop side ---------------------------------------------
+
+    @callback
+    def _schedule_connected(self) -> None:
+        if self.on_connected is not None and not self._stopped:
+            self.hass.async_create_task(self.on_connected())
+
+    @callback
+    def _schedule_message(self, message: Any) -> None:
+        for pattern, (handler, _qos) in self._subs.items():
+            if _topic_matches(pattern, message.topic):
+                payload = message.payload.decode("utf-8", errors="replace")
+                self.hass.async_create_task(
+                    handler(message.topic, payload, bool(message.retain))
+                )
+
+    async def async_publish(
+        self, topic: str, payload: str, qos: int, retain: bool
+    ) -> None:
+        if self._client is None:
+            return
+        # paho queues QoS>0 while offline (bounded); thread-safe
+        self._client.publish(topic, payload, qos, retain)
+
+    async def async_subscribe(
+        self, topic: str, handler: MessageHandler, qos: int
+    ) -> CALLBACK_TYPE:
+        self._subs[topic] = (handler, qos)
+        if self._client is not None and self._connected.is_set():
+            self._client.subscribe(topic, qos)
+
+        @callback
+        def _unsub() -> None:
+            self._subs.pop(topic, None)
+            if self._client is not None and self._connected.is_set():
+                self._client.unsubscribe(topic)
+
+        return _unsub
+
+    @callback
+    def async_stop(self) -> None:
+        self._stopped = True
+        client, self._client = self._client, None
+        if client is None:
+            return
+        self.hass.async_add_executor_job(self._shutdown, client)
+
+    @staticmethod
+    def _shutdown(client: Any) -> None:
+        try:
+            client.disconnect()
+        finally:
+            client.loop_stop()
+
+
+def _topic_matches(pattern: str, topic: str) -> bool:
+    """MQTT wildcard match for + and #."""
+    p_parts = pattern.split("/")
+    t_parts = topic.split("/")
+    for i, part in enumerate(p_parts):
+        if part == "#":
+            return True
+        if i >= len(t_parts):
+            return False
+        if part != "+" and part != t_parts[i]:
+            return False
+    return len(p_parts) == len(t_parts)
+
+
+async def async_test_connection(
+    hass: HomeAssistant,
+    host: str,
+    port: int,
+    tls: bool,
+    username: str | None,
+    password: str | None,
+) -> str | None:
+    """Try to connect once; return None on success or an error key."""
+    import paho.mqtt.client as paho  # noqa: PLC0415
+
+    result: dict[str, str | None] = {}
+    done = threading.Event()
+
+    def _run() -> None:
+        client = paho.Client(paho.CallbackAPIVersion.VERSION2, clean_session=True)
+        if username:
+            client.username_pw_set(username, password or None)
+        if tls:
+            client.tls_set_context(ssl.create_default_context())
+
+        def on_connect(_c: Any, _u: Any, _f: Any, rc: Any, _p: Any) -> None:
+            if rc.is_failure:
+                text = str(rc).lower()
+                bad_auth = "not authorized" in text or "bad user" in text
+                result["error"] = "invalid_auth" if bad_auth else "cannot_connect"
+            else:
+                result["error"] = None
+            done.set()
+
+        client.on_connect = on_connect
+        try:
+            client.connect_async(host, port, keepalive=10)
+            client.loop_start()
+            if not done.wait(CONNECT_TIMEOUT):
+                result["error"] = "cannot_connect"
+        except (OSError, ValueError, ssl.SSLError):
+            result["error"] = "cannot_connect"
+        finally:
+            try:
+                client.disconnect()
+            finally:
+                client.loop_stop()
+
+    await asyncio.shield(hass.async_add_executor_job(_run))
+    return result.get("error", "cannot_connect")

@@ -1,0 +1,132 @@
+# WattIs Bridge
+
+Home-Assistant-Integration für die WattIs-Standorte. Sie macht zwei Dinge, mehr nicht:
+
+1. **Daten raus:** Ausgewählte Sensoren werden per MQTT veröffentlicht.
+2. **Befehle rein:** Die Zentrale darf ausgewählte Entitäten schalten. Alles läuft über eine Whitelist, die am Standort in der HA-Oberfläche gepflegt wird.
+
+Was nicht ausgewählt ist, ist von außen weder sichtbar noch steuerbar. Der Standort bleibt autonom: Fällt die Verbindung aus, laufen lokale Automationen weiter.
+
+## Installation
+
+**Über HACS:** HACS → Menü → Benutzerdefinierte Repositories → URL dieses Repos, Kategorie *Integration* → installieren → HA neu starten.
+
+**Von Hand:** Ordner `custom_components/wattis_bridge` nach `/config/custom_components/` kopieren und HA neu starten.
+
+Voraussetzung nur beim Modus *über lokales MQTT*: Die MQTT-Integration ist eingerichtet (z. B. Mosquitto-Add-on). Im Modus *direkt zur Zentrale* wird sie nicht gebraucht.
+
+## Einrichtung
+
+Einstellungen → Geräte & Dienste → Integration hinzufügen → *WattIs Bridge*.
+
+Die Einrichtung hat drei Schritte: Standort und Verbindungsart, bei *direkt* die Zentrale (mit Verbindungstest), dann die Entitäten.
+
+| Feld | Bedeutung |
+|---|---|
+| Verbindung | *Direkt zur Zentrale* (eigene MQTT-Verbindung) oder *über lokales MQTT* (Mosquitto-Bridge, siehe unten) |
+| Host, Port, TLS, Benutzer, Passwort | Nur bei *direkt*. Beim Cloudflare-Tunnel die Adresse des lokalen `cloudflared`-Containers (z. B. `192.168.1.20:18830`), bei WireGuard die VPN-Adresse des Brokers |
+| Standort-ID | z. B. `jan`, `rathaus`, `schule` (Kleinbuchstaben, Ziffern, `-`, `_`) |
+| Topic-Präfix | Standard `standort` |
+| Sensoren | `sensor.*` und `binary_sensor.*`, die veröffentlicht werden |
+| Schaltbare Entitäten | `light.*`, `switch.*`, `climate.*`, die die Zentrale steuern darf |
+| Befehle gültig für | Standard 60 s, ältere Befehle werden verworfen |
+| Mindestabstand | Standard 10 s pro Sensor, danach wird der letzte Wert gesendet. Unter *Konfigurieren* zusätzlich pro Sensor einstellbar (leer = Standard, 0 = jede Änderung sofort) |
+| Solltemperatur min/max | Grenzen für `climate` (Standard 15 bis 24 °C) |
+
+Die Auswahl und die Intervalle lassen sich später unter *Konfigurieren* ändern. Adresse oder Login der Zentrale ändert man über *Neu konfigurieren* im Menü der Integration.
+
+## Verbindungsarten
+
+**Direkt zur Zentrale:** Die Integration liest die Entitäten aus Home Assistant und verbindet sich mit einer eigenen MQTT-Verbindung zum zentralen Broker. Das lokale MQTT (Zigbee2MQTT usw.) bleibt unberührt und wird nicht benutzt. Bei einem Ausfall puffert der Client bis zu 500 Nachrichten und sendet nach dem Wiederverbinden alle aktuellen Werte neu. Sicherheitsnetz ist die lokale Historie in HA.
+
+**Über lokales MQTT:** Die Integration schreibt ins lokale MQTT von HA, und eine Mosquitto-Bridge schiebt die Topics zur Zentrale (siehe unten). Das puffert bei Ausfall am zuverlässigsten (`cleansession false`).
+
+## Topics
+
+Der Name `<name>` ist die Objekt-ID der Entität (`light.buero_lampe` → `buero_lampe`). Bei Namensgleichheit wird die Domain angehängt. **Wer eine Entität umbenennt, ändert ihr Topic.**
+
+| Richtung | Topic | Payload |
+|---|---|---|
+| raus | `<präfix>/<id>/energie/<name>` (retained) | `{"value": 123.4, "unit": "W", "ts": 1765800000}` |
+| raus | `<präfix>/<id>/state/<name>` (retained) | `{"state": "on", "ts": ...}`, bei `climate` zusätzlich `temperature` und `current_temperature` |
+| rein | `<präfix>/<id>/cmd/<name>` (nicht retained) | `{"cmd": "on", "ts": 1765800000}` |
+| raus | `<präfix>/<id>/status` (retained, mit Last Will) | `{"online": true, "ts": ...}`. Bei der direkten Verbindung setzt der Broker bei einem Abbruch `online: false` |
+| raus | `<präfix>/<id>/meta/<name>` (retained) | Beschreibung: `{"domain", "kind", "name", "unit", "device_class", "state_class"}` |
+| raus | `<präfix>/<id>/ack/<name>` | `{"ok": true, "cmd": "on", "ts": ...}` oder `{"ok": false, "reason": "..."}` |
+
+### Befehle
+
+| Domain | erlaubte `cmd` |
+|---|---|
+| `light`, `switch` | `on`, `off`, `toggle` |
+| `climate` | `set_temperature` mit `"value": 21.5` (innerhalb der eingestellten Grenzen) |
+
+Alles andere wird abgelehnt. Gründe im Ack: `invalid_json`, `missing_cmd`, `missing_ts`, `ts_out_of_range`, `invalid_value`, `unknown_alias`, `cmd_not_allowed`, `missing_value`, `out_of_range`, `retained_ignored`, `entity_missing`, `service_error`.
+
+`ts` ist die Unix-Zeit in Sekunden. Die Uhren der Rechner müssen ungefähr stimmen, sonst wird zu Recht abgelehnt.
+
+## Mosquitto-Bridge am Standort (nur Modus *über lokales MQTT*)
+
+Die Integration schreibt direkt auf die vollen Topics, die Bridge braucht deshalb keine Präfixe.
+
+```
+connection <id>
+address <zentral>:8883
+remote_username <id>
+remote_password ***
+cleansession false
+topic standort/<id>/energie/# out 1
+topic standort/<id>/state/#   out 1
+topic standort/<id>/ack/#     out 1
+topic standort/<id>/status    out 1
+topic standort/<id>/meta/#    out 1
+topic standort/<id>/cmd/#     in  1
+```
+
+## ACL auf dem zentralen Broker
+
+```
+user <id>
+topic write standort/<id>/energie/#
+topic write standort/<id>/state/#
+topic write standort/<id>/ack/#
+topic write standort/<id>/status
+topic write standort/<id>/meta/#
+topic read  standort/<id>/cmd/#
+
+user zentrale
+topic write standort/+/cmd/#
+topic read  standort/#
+```
+
+So sieht ein Standort nur seine eigenen Befehle und schreibt nur in seinen eigenen Bereich.
+
+## Schnelltest
+
+Auf einem Rechner mit Zugang zum Broker:
+
+```
+mosquitto_pub -t standort/<id>/cmd/buero_lampe \
+  -m "{\"cmd\":\"on\",\"ts\":$(date +%s)}"
+mosquitto_sub -t "standort/<id>/ack/#" -v
+```
+
+Danach sollte die Lampe angehen und ein Ack mit `"ok": true` kommen. Mit altem `ts` oder unbekanntem `cmd` passiert nichts, und das Ack nennt den Grund.
+
+## Sicherheit
+
+- Befehle gelten nur für Entitäten aus der Auswahl. Die Entität steht nie im Payload, nur im Topic-Namen, und wird gegen die Whitelist geprüft.
+- Befehle sind nur kurz gültig und dürfen nicht retained sein.
+- Die Integration veröffentlicht nichts außer den ausgewählten Sensoren und dem Zustand der schaltbaren Entitäten.
+- Alte retained-Nachrichten bleiben auf dem Broker, wenn eine Entität aus der Auswahl entfernt wird. Auf dem Broker löschen (leere retained Nachricht senden).
+
+## Entwicklung
+
+```
+pip install pytest-homeassistant-custom-component
+pytest
+```
+
+Die Befehlslogik steht in `logic.py` ohne HA-Abhängigkeit, die Tests dazu laufen auch ohne HA.
+
+Getestet: 74 Tests mit gemocktem MQTT, dazu ein Lauf der direkten Verbindung gegen einen echten Broker (Veröffentlichen, Befehl empfangen, Verbindungstest).

@@ -1,0 +1,100 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up WattIs Bridge",
+        "description": "Sets the site and the connection to the central broker. Then you pick the entities. Anything not selected stays invisible and cannot be controlled.",
+        "data": {
+          "site_id": "Site ID",
+          "prefix": "Topic prefix",
+          "connection": "Connection to the central broker"
+        },
+        "data_description": {
+          "site_id": "Lowercase letters, digits, - and _ (e.g. jan, town-hall). Appears in the topic: <prefix>/<id>/..."
+        }
+      },
+      "remote": {
+        "title": "Central MQTT broker",
+        "description": "Address and login of the central broker. With a Cloudflare tunnel this is the address of the local cloudflared container, with WireGuard the broker's VPN address.",
+        "data": {
+          "host": "Host",
+          "port": "Port",
+          "tls": "Use TLS",
+          "username": "Username",
+          "password": "Password"
+        }
+      },
+      "entities": {
+        "title": "Select entities",
+        "data": {
+          "sensors": "Sensors to publish",
+          "controls": "Entities that may be switched",
+          "ttl": "Commands valid for",
+          "min_interval": "Default minimum interval per sensor",
+          "climate_min": "Target temperature minimum",
+          "climate_max": "Target temperature maximum"
+        },
+        "data_description": {
+          "ttl": "Commands with an older timestamp are discarded.",
+          "min_interval": "Protects against message floods. 0 = every change immediately. Can be set per sensor (options)."
+        }
+      },
+      "reconfigure": {
+        "title": "Change central broker",
+        "data": {
+          "host": "Host",
+          "port": "Port",
+          "tls": "Use TLS",
+          "username": "Username",
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "invalid_site_id": "Only lowercase letters, digits, - and _ (max. 32 characters, not starting with - or _).",
+      "invalid_prefix": "Only lowercase letters, digits, -, _ and / allowed.",
+      "climate_range": "The minimum must be lower than the maximum.",
+      "cannot_connect": "Cannot reach the central broker. Check address, port and TLS.",
+      "invalid_auth": "Username or password rejected."
+    },
+    "abort": {
+      "already_configured": "This site is already configured.",
+      "not_remote": "This site uses Home Assistant's local MQTT.",
+      "reconfigure_successful": "Central broker updated."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Adjust WattIs Bridge",
+        "data": {
+          "sensors": "Sensors to publish",
+          "controls": "Entities that may be switched",
+          "ttl": "Commands valid for",
+          "min_interval": "Default minimum interval per sensor",
+          "climate_min": "Target temperature minimum",
+          "climate_max": "Target temperature maximum"
+        },
+        "data_description": {
+          "ttl": "Commands with an older timestamp are discarded.",
+          "min_interval": "Protects against message floods. 0 = every change immediately. Can be set per sensor (options)."
+        }
+      },
+      "intervals": {
+        "title": "Minimum interval per sensor",
+        "description": "Leave empty = default ({default} s). Seconds between two messages of this sensor."
+      }
+    },
+    "error": {
+      "climate_range": "The minimum must be lower than the maximum."
+    }
+  },
+  "selector": {
+    "connection": {
+      "options": {
+        "remote": "Directly to the central broker (enter URL)",
+        "local": "Via Home Assistant's local MQTT (bridge)"
+      }
+    }
+  }
+}

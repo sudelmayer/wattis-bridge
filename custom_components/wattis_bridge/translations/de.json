@@ -1,0 +1,100 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "WattIs Bridge einrichten",
+        "description": "Legt Standort und Verbindung zur Zentrale fest. Danach wählst du die Entitäten aus. Was nicht ausgewählt ist, bleibt unsichtbar und nicht steuerbar.",
+        "data": {
+          "site_id": "Standort-ID",
+          "prefix": "Topic-Präfix",
+          "connection": "Verbindung zur Zentrale"
+        },
+        "data_description": {
+          "site_id": "Kleinbuchstaben, Ziffern, - und _ (z. B. jan, rathaus, schule). Erscheint im Topic: <Präfix>/<ID>/..."
+        }
+      },
+      "remote": {
+        "title": "Zentrale (MQTT-Broker)",
+        "description": "Adresse und Login der Zentrale. Bei Cloudflare-Tunnel ist das die Adresse des lokalen cloudflared-Containers, bei WireGuard die VPN-Adresse des Brokers.",
+        "data": {
+          "host": "Host",
+          "port": "Port",
+          "tls": "TLS verwenden",
+          "username": "Benutzer",
+          "password": "Passwort"
+        }
+      },
+      "entities": {
+        "title": "Entitäten auswählen",
+        "data": {
+          "sensors": "Sensoren zum Veröffentlichen",
+          "controls": "Entitäten, die geschaltet werden dürfen",
+          "ttl": "Befehle gültig für",
+          "min_interval": "Standard-Mindestabstand pro Sensor",
+          "climate_min": "Solltemperatur Minimum",
+          "climate_max": "Solltemperatur Maximum"
+        },
+        "data_description": {
+          "ttl": "Befehle mit älterem Zeitstempel werden verworfen.",
+          "min_interval": "Schutz vor zu vielen Nachrichten. 0 = jede Änderung sofort. Pro Sensor änderbar (Optionen)."
+        }
+      },
+      "reconfigure": {
+        "title": "Zentrale ändern",
+        "data": {
+          "host": "Host",
+          "port": "Port",
+          "tls": "TLS verwenden",
+          "username": "Benutzer",
+          "password": "Passwort"
+        }
+      }
+    },
+    "error": {
+      "invalid_site_id": "Nur Kleinbuchstaben, Ziffern, - und _ (max. 32 Zeichen, nicht mit - oder _ beginnen).",
+      "invalid_prefix": "Nur Kleinbuchstaben, Ziffern, -, _ und / erlaubt.",
+      "climate_range": "Das Minimum muss kleiner als das Maximum sein.",
+      "cannot_connect": "Keine Verbindung zur Zentrale. Adresse, Port und TLS prüfen.",
+      "invalid_auth": "Benutzer oder Passwort wurden abgelehnt."
+    },
+    "abort": {
+      "already_configured": "Dieser Standort ist bereits eingerichtet.",
+      "not_remote": "Dieser Standort nutzt das lokale MQTT von Home Assistant.",
+      "reconfigure_successful": "Zentrale aktualisiert."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "WattIs Bridge anpassen",
+        "data": {
+          "sensors": "Sensoren zum Veröffentlichen",
+          "controls": "Entitäten, die geschaltet werden dürfen",
+          "ttl": "Befehle gültig für",
+          "min_interval": "Standard-Mindestabstand pro Sensor",
+          "climate_min": "Solltemperatur Minimum",
+          "climate_max": "Solltemperatur Maximum"
+        },
+        "data_description": {
+          "ttl": "Befehle mit älterem Zeitstempel werden verworfen.",
+          "min_interval": "Schutz vor zu vielen Nachrichten. 0 = jede Änderung sofort. Pro Sensor änderbar (Optionen)."
+        }
+      },
+      "intervals": {
+        "title": "Mindestabstand pro Sensor",
+        "description": "Leer lassen = Standard ({default} s). Sekunden zwischen zwei Nachrichten dieses Sensors."
+      }
+    },
+    "error": {
+      "climate_range": "Das Minimum muss kleiner als das Maximum sein."
+    }
+  },
+  "selector": {
+    "connection": {
+      "options": {
+        "remote": "Direkt zur Zentrale (URL eintragen)",
+        "local": "Über lokales MQTT von Home Assistant (Bridge)"
+      }
+    }
+  }
+}
