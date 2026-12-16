@@ -21,6 +21,13 @@ CONF_PROTOCOL = "protocol"
 CONF_WS_PATH = "ws_path"
 CONF_CF_ID = "cf_client_id"
 CONF_CF_SECRET = "cf_client_secret"
+CONF_FORMAT = "topic_format"
+CONF_NAMES = "names"
+CONF_HEARTBEAT = "heartbeat"
+
+FORMAT_HUB = "hub"
+FORMAT_FULL = "full"
+DEFAULT_HEARTBEAT = 300
 
 PROTOCOL_TCP = "tcp"
 PROTOCOL_WS = "websockets"
@@ -29,7 +36,7 @@ DEFAULT_WS_PATH = "/"
 CONNECTION_LOCAL = "local"
 CONNECTION_REMOTE = "remote"
 
-DEFAULT_PREFIX = "standort"
+DEFAULT_PREFIX = "wattis"
 DEFAULT_TTL = 60
 DEFAULT_MIN_INTERVAL = 10
 DEFAULT_CLIMATE_MIN = 15.0
@@ -37,5 +44,5 @@ DEFAULT_CLIMATE_MAX = 24.0
 DEFAULT_PORT = 1883
 DEFAULT_TLS_PORT = 8883
 
-SENSOR_DOMAINS = ["sensor", "binary_sensor"]
+SENSOR_DOMAINS = ["sensor", "binary_sensor", "input_number", "number"]
 CONTROL_DOMAINS = ["light", "switch", "climate"]

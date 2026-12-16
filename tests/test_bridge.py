@@ -2,6 +2,7 @@
 
 from datetime import timedelta
 import json
+import re
 import time
 from unittest.mock import MagicMock, patch
 
@@ -337,12 +338,16 @@ async def test_config_flow_local(hass: HomeAssistant) -> None:
     assert result["type"] is FlowResultType.FORM
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"],
-        {"site_id": "Jan", "prefix": "standort", "connection": "local"},
+        {"site_id": "Jan", "prefix": "standort", "connection": "local", "topic_format": "full"},
     )
     assert result["step_id"] == "entities"
     with patch(f"{PKG}.async_setup_entry", return_value=True):
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], ENTITY_INPUT
+        )
+        assert result["step_id"] == "names"
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"sensor.power_total": "power_total"}
         )
         await hass.async_block_till_done()
     assert result["type"] is FlowResultType.CREATE_ENTRY
@@ -350,6 +355,7 @@ async def test_config_flow_local(hass: HomeAssistant) -> None:
         "site_id": "jan",
         "prefix": "standort",
         "connection": "local",
+        "topic_format": "full",
     }
     assert result["options"]["controls"] == ["light.buero_lampe"]
     assert result["options"]["ttl"] == 60
@@ -359,7 +365,7 @@ async def test_config_flow_remote_ok(hass: HomeAssistant) -> None:
     result = await _start_flow(hass)
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"],
-        {"site_id": "jan", "prefix": "standort", "connection": "remote"},
+        {"site_id": "jan", "prefix": "standort", "connection": "remote", "topic_format": "full"},
     )
     assert result["step_id"] == "remote"
     remote = {
@@ -378,6 +384,10 @@ async def test_config_flow_remote_ok(hass: HomeAssistant) -> None:
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], ENTITY_INPUT
         )
+        assert result["step_id"] == "names"
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"sensor.power_total": "power_total"}
+        )
         await hass.async_block_till_done()
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["data"]["connection"] == "remote"
@@ -390,7 +400,7 @@ async def test_config_flow_remote_errors_keep_form(hass: HomeAssistant) -> None:
     result = await _start_flow(hass)
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"],
-        {"site_id": "jan", "prefix": "standort", "connection": "remote"},
+        {"site_id": "jan", "prefix": "standort", "connection": "remote", "topic_format": "full"},
     )
     remote = {"host": "x", "port": 1883, "tls": False, "username": "", "password": ""}
     for error in ("cannot_connect", "invalid_auth"):
@@ -406,7 +416,7 @@ async def test_config_flow_rejects_bad_site_id(hass: HomeAssistant) -> None:
     result = await _start_flow(hass)
     bad = await hass.config_entries.flow.async_configure(
         result["flow_id"],
-        {"site_id": "bad id!", "prefix": "standort", "connection": "local"},
+        {"site_id": "bad id!", "prefix": "standort", "connection": "local", "topic_format": "full"},
     )
     assert bad["errors"] == {"site_id": "invalid_site_id"}
 
@@ -415,7 +425,7 @@ async def test_config_flow_rejects_climate_range(hass: HomeAssistant) -> None:
     result = await _start_flow(hass)
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"],
-        {"site_id": "ok", "prefix": "standort", "connection": "local"},
+        {"site_id": "ok", "prefix": "standort", "connection": "local", "topic_format": "full"},
     )
     bad = await hass.config_entries.flow.async_configure(
         result["flow_id"], {**ENTITY_INPUT, "climate_min": 25}
@@ -440,6 +450,10 @@ async def test_options_flow_per_sensor_intervals(hass: HomeAssistant) -> None:
                 "climate_max": 24,
             },
         )
+        assert result["step_id"] == "names"
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"sensor.a": "haus_w", "sensor.b": "zaehler_kwh"}
+        )
         assert result["step_id"] == "intervals"
         # only sensor.a gets its own interval, sensor.b stays on default
         result = await hass.config_entries.options.async_configure(
@@ -448,6 +462,7 @@ async def test_options_flow_per_sensor_intervals(hass: HomeAssistant) -> None:
         await hass.async_block_till_done()
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["data"]["intervals"] == {"sensor.a": 30}
+    assert result["data"]["names"] == {"sensor.a": "haus_w", "sensor.b": "zaehler_kwh"}
     assert result["data"]["min_interval"] == 10
 
 
@@ -504,7 +519,7 @@ async def test_config_flow_remote_websocket_stores_cloudflare(hass: HomeAssistan
     result = await _start_flow(hass)
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"],
-        {"site_id": "jan", "prefix": "standort", "connection": "remote"},
+        {"site_id": "jan", "prefix": "standort", "connection": "remote", "topic_format": "full"},
     )
     remote = {
         "host": "wattis-mqtt.example.cc",
@@ -533,6 +548,155 @@ async def test_config_flow_remote_websocket_stores_cloudflare(hass: HomeAssistan
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], ENTITY_INPUT
         )
+        assert result["step_id"] == "names"
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"sensor.power_total": "power_total"}
+        )
         await hass.async_block_till_done()
     assert result["data"]["protocol"] == "websockets"
     assert result["data"]["cf_client_id"] == "abc.access"
+
+
+# --- hub format ------------------------------------------------------------
+
+HUB_BASE = "wattis/jan"
+
+
+def make_hub_entry(**options):
+    opts = {
+        "sensors": ["sensor.power_total", "input_number.flaeche"],
+        "names": {
+            "sensor.power_total": "hausverbrauch_w",
+            "input_number.flaeche": "info_flaeche_m2",
+        },
+        "min_interval": 10,
+        "heartbeat": 300,
+    }
+    opts.update(options)
+    return MockConfigEntry(
+        domain=DOMAIN,
+        data={"site_id": "jan", "prefix": "wattis", "topic_format": "hub"},
+        options=opts,
+    )
+
+
+async def test_hub_format_flat_topic_iso_ts_no_retain(hass: HomeAssistant) -> None:
+    hass.states.async_set("sensor.power_total", "1234.5", {"unit_of_measurement": "W"})
+    hass.states.async_set("input_number.flaeche", "420", {"unit_of_measurement": "m²"})
+    bridge, tr = await start_bridge(hass, make_hub_entry())
+    try:
+        sent = {t: (p, r) for t, p, r in published(tr)}
+        payload, retain = sent[f"{HUB_BASE}/hausverbrauch_w"]
+        assert retain is False
+        assert payload["value"] == 1234.5
+        assert payload["unit"] == "W"
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", payload["ts"])
+        assert sent[f"{HUB_BASE}/info_flaeche_m2"][0]["value"] == 420.0
+        # nothing but measurements: no status, meta, state, energie topics
+        assert set(sent) == {f"{HUB_BASE}/hausverbrauch_w", f"{HUB_BASE}/info_flaeche_m2"}
+        assert all(q == 1 for _, _, q, _ in tr.sent)
+        assert tr.subs == {}  # no command channel
+        assert tr.will_set is None
+    finally:
+        await bridge.async_stop()
+
+
+async def test_hub_format_ignores_controls_and_text_values(hass: HomeAssistant) -> None:
+    hass.states.async_set("sensor.power_total", "unknown")
+    hass.states.async_set("input_number.flaeche", "abc")
+    hass.states.async_set("light.buero_lampe", "off")
+    entry = make_hub_entry(controls=["light.buero_lampe"])
+    bridge, tr = await start_bridge(hass, entry)
+    try:
+        assert tr.sent == []  # unusable and non numeric values are skipped
+        assert bridge.controls == {}
+    finally:
+        await bridge.async_stop()
+
+
+async def test_hub_format_stop_sends_nothing(hass: HomeAssistant) -> None:
+    hass.states.async_set("sensor.power_total", "1")
+    bridge, tr = await start_bridge(hass, make_hub_entry())
+    tr.sent.clear()
+    await bridge.async_stop()
+    assert tr.sent == []
+    assert tr.stopped
+
+
+async def test_hub_heartbeat_resends_all_values(hass: HomeAssistant) -> None:
+    hass.states.async_set("sensor.power_total", "5", {"unit_of_measurement": "W"})
+    hass.states.async_set("input_number.flaeche", "420")
+    bridge, tr = await start_bridge(hass, make_hub_entry(heartbeat=60))
+    try:
+        tr.sent.clear()
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=61))
+        await hass.async_block_till_done()
+        assert {t for t, _, _ in published(tr)} == {
+            f"{HUB_BASE}/hausverbrauch_w",
+            f"{HUB_BASE}/info_flaeche_m2",
+        }
+    finally:
+        await bridge.async_stop()
+
+
+async def test_hub_heartbeat_off(hass: HomeAssistant) -> None:
+    hass.states.async_set("sensor.power_total", "5")
+    bridge, tr = await start_bridge(hass, make_hub_entry(heartbeat=0))
+    try:
+        assert bridge._unsub_heartbeat is None
+    finally:
+        await bridge.async_stop()
+
+
+async def test_names_apply_in_full_format(hass: HomeAssistant) -> None:
+    hass.states.async_set("sensor.power_total", "7")
+    bridge, tr = await start_bridge(
+        hass, make_entry(names={"sensor.power_total": "hausverbrauch_w"})
+    )
+    try:
+        assert f"{BASE}/energie/hausverbrauch_w" in [t for t, _, _ in published(tr)]
+    finally:
+        await bridge.async_stop()
+
+
+async def test_config_flow_hub_skips_control_fields_and_asks_names(
+    hass: HomeAssistant,
+) -> None:
+    result = await _start_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {"site_id": "jan", "prefix": "wattis", "connection": "local"},  # hub is default
+    )
+    assert result["step_id"] == "entities"
+    fields = {str(k) for k in result["data_schema"].schema}
+    assert "controls" not in fields
+    assert "climate_min" not in fields
+    assert {"sensors", "min_interval", "heartbeat"} <= fields
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {"sensors": ["sensor.a", "sensor.b"], "min_interval": 10, "heartbeat": 300},
+    )
+    assert result["step_id"] == "names"
+    bad = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"sensor.a": "Haus Verbrauch!", "sensor.b": "b"}
+    )
+    assert bad["errors"] == {"base": "invalid_name"}
+    bad = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"sensor.a": "x", "sensor.b": "x"}
+    )
+    assert bad["errors"] == {"base": "duplicate_name"}
+
+    with patch(f"{PKG}.async_setup_entry", return_value=True):
+        done = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"sensor.a": "hausverbrauch_w", "sensor.b": "zaehler_bezug_kwh"}
+        )
+        await hass.async_block_till_done()
+    assert done["type"] is FlowResultType.CREATE_ENTRY
+    assert done["data"]["topic_format"] == "hub"
+    assert done["data"]["prefix"] == "wattis"
+    assert done["options"]["names"] == {
+        "sensor.a": "hausverbrauch_w",
+        "sensor.b": "zaehler_bezug_kwh",
+    }
+    assert done["options"]["heartbeat"] == 300

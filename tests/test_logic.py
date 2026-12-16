@@ -154,3 +154,29 @@ def test_valid_prefixes(prefix):
 @pytest.mark.parametrize("prefix", ["", "#", "a/+", "a b", "/x", "Standort"])
 def test_invalid_prefixes(prefix):
     assert not logic.PREFIX_RE.match(prefix)
+
+
+def test_alias_overrides_win_and_others_avoid_clashes():
+    result = logic.build_alias_map(
+        ["sensor.a", "sensor.b", "sensor.c"],
+        {"sensor.a": "hausverbrauch_w", "sensor.b": "c"},
+    )
+    assert result["hausverbrauch_w"] == "sensor.a"
+    assert result["c"] == "sensor.b"
+    # sensor.c wants "c" but it is taken
+    assert result["c_sensor"] == "sensor.c"
+
+
+def test_alias_invalid_or_duplicate_overrides_are_ignored():
+    result = logic.build_alias_map(
+        ["sensor.a", "sensor.b"], {"sensor.a": "Bad Name!", "sensor.b": "x"}
+    )
+    assert result == {"a": "sensor.a", "x": "sensor.b"}
+    dup = logic.build_alias_map(["sensor.a", "sensor.b"], {"sensor.a": "x", "sensor.b": "x"})
+    assert sorted(dup.values()) == ["sensor.a", "sensor.b"]
+    assert dup["x"] == "sensor.a"
+
+
+def test_iso_utc():
+    assert logic.iso_utc(0) == "1970-01-01T00:00:00Z"
+    assert logic.iso_utc(1765800000.9) == "2025-12-15T12:00:00Z"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from functools import partial
 import json
 import logging
@@ -13,7 +14,11 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import CALLBACK_TYPE, Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.event import async_call_later, async_track_state_change_event
+from homeassistant.helpers.event import (
+    async_call_later,
+    async_track_state_change_event,
+    async_track_time_interval,
+)
 
 from .const import (
     CONF_CLIMATE_MAX,
@@ -22,9 +27,12 @@ from .const import (
     CONF_CF_SECRET,
     CONF_CONNECTION,
     CONF_CONTROLS,
+    CONF_FORMAT,
+    CONF_HEARTBEAT,
     CONF_HOST,
     CONF_INTERVALS,
     CONF_MIN_INTERVAL,
+    CONF_NAMES,
     CONF_PASSWORD,
     CONF_PORT,
     CONF_PREFIX,
@@ -38,17 +46,21 @@ from .const import (
     CONNECTION_REMOTE,
     DEFAULT_CLIMATE_MAX,
     DEFAULT_CLIMATE_MIN,
+    DEFAULT_HEARTBEAT,
     DEFAULT_MIN_INTERVAL,
     DEFAULT_PORT,
     DEFAULT_PREFIX,
     DEFAULT_TTL,
     DEFAULT_WS_PATH,
+    FORMAT_FULL,
+    FORMAT_HUB,
     PROTOCOL_WS,
 )
 from .logic import (
     CommandError,
     build_alias_map,
     cloudflare_headers,
+    iso_utc,
     parse_command,
     resolve_command,
 )
@@ -113,8 +125,13 @@ class WattisBridge:
         prefix: str = entry.data.get(CONF_PREFIX, DEFAULT_PREFIX)
         self.base = f"{prefix}/{site_id}"
 
-        self.sensors = build_alias_map(conf.get(CONF_SENSORS, []))
-        self.controls = build_alias_map(conf.get(CONF_CONTROLS, []))
+        # Hub format: measurements only, flat topics, no control channel
+        self.hub = conf.get(CONF_FORMAT, FORMAT_FULL) == FORMAT_HUB
+        self.sensors = build_alias_map(conf.get(CONF_SENSORS, []), conf.get(CONF_NAMES))
+        self.controls = (
+            {} if self.hub else build_alias_map(conf.get(CONF_CONTROLS, []))
+        )
+        self.heartbeat = float(conf.get(CONF_HEARTBEAT, DEFAULT_HEARTBEAT))
         self._sensor_alias = {eid: alias for alias, eid in self.sensors.items()}
         self._control_alias = {eid: alias for alias, eid in self.controls.items()}
 
@@ -132,6 +149,7 @@ class WattisBridge:
         self._pending: dict[str, CALLBACK_TYPE] = {}
         self._unsub_cmd: CALLBACK_TYPE | None = None
         self._unsub_state: CALLBACK_TYPE | None = None
+        self._unsub_heartbeat: CALLBACK_TYPE | None = None
 
     def interval_for(self, entity_id: str) -> float:
         """Minimum seconds between two publishes of this sensor."""
@@ -139,19 +157,26 @@ class WattisBridge:
 
     async def async_start(self) -> None:
         """Connect, subscribe to commands and state changes, publish current values."""
-        self.transport.will(
-            f"{self.base}/status", json.dumps({"online": False, "ts": int(time.time())})
-        )
+        if not self.hub:
+            self.transport.will(
+                f"{self.base}/status",
+                json.dumps({"online": False, "ts": int(time.time())}),
+            )
         self.transport.on_connected = self._publish_all
         await self.transport.async_start()
 
-        self._unsub_cmd = await self.transport.async_subscribe(
-            f"{self.base}/cmd/+", self._handle_command, 1
-        )
+        if not self.hub:
+            self._unsub_cmd = await self.transport.async_subscribe(
+                f"{self.base}/cmd/+", self._handle_command, 1
+            )
         tracked = [*self._sensor_alias, *self._control_alias]
         if tracked:
             self._unsub_state = async_track_state_change_event(
                 self.hass, tracked, self._handle_state_event
+            )
+        if self.hub and self.heartbeat > 0 and self._sensor_alias:
+            self._unsub_heartbeat = async_track_time_interval(
+                self.hass, self._handle_heartbeat, timedelta(seconds=self.heartbeat)
             )
         # A remote transport announces itself once the connection is up
         if not isinstance(self.transport, RemoteTransport):
@@ -162,19 +187,29 @@ class WattisBridge:
         for cancel in self._pending.values():
             cancel()
         self._pending.clear()
-        if self._unsub_state:
-            self._unsub_state()
-            self._unsub_state = None
-        if self._unsub_cmd:
-            self._unsub_cmd()
-            self._unsub_cmd = None
-        await self._publish(
-            f"{self.base}/status", {"online": False, "ts": int(time.time())}, True
-        )
+        for attr in ("_unsub_state", "_unsub_cmd", "_unsub_heartbeat"):
+            unsub = getattr(self, attr)
+            if unsub:
+                unsub()
+                setattr(self, attr, None)
+        if not self.hub:
+            await self._publish(
+                f"{self.base}/status", {"online": False, "ts": int(time.time())}, True
+            )
         self.transport.async_stop()
+
+    @callback
+    def _handle_heartbeat(self, _now: Any) -> None:
+        """Resend all sensor values so quiet sensors stay visible at the hub."""
+        for entity_id in self._sensor_alias:
+            self.hass.async_create_task(self._publish_sensor(entity_id))
 
     async def _publish_all(self) -> None:
         """Status, descriptions and current values (start and every reconnect)."""
+        if self.hub:
+            for entity_id in self._sensor_alias:
+                await self._publish_sensor(entity_id)
+            return
         await self._publish(
             f"{self.base}/status", {"online": True, "ts": int(time.time())}, True
         )
@@ -240,14 +275,24 @@ class WattisBridge:
         try:
             value = float(state.state)
         except ValueError:
-            pass
+            if self.hub:  # the hub only takes numbers
+                return
+        alias = self._sensor_alias[entity_id]
+        unit = state.attributes.get("unit_of_measurement")
+        if self.hub:
+            await self._publish(
+                f"{self.base}/{alias}",
+                {
+                    "ts": iso_utc(state.last_updated.timestamp()),
+                    "value": value,
+                    "unit": unit or "",
+                },
+                retain=False,
+            )
+            return
         await self._publish(
-            f"{self.base}/energie/{self._sensor_alias[entity_id]}",
-            {
-                "value": value,
-                "unit": state.attributes.get("unit_of_measurement"),
-                "ts": int(time.time()),
-            },
+            f"{self.base}/energie/{alias}",
+            {"value": value, "unit": unit, "ts": int(time.time())},
             retain=True,
         )
 

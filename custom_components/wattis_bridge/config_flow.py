@@ -18,9 +18,12 @@ from .const import (
     CONF_CF_SECRET,
     CONF_CONNECTION,
     CONF_CONTROLS,
+    CONF_FORMAT,
+    CONF_HEARTBEAT,
     CONF_HOST,
     CONF_INTERVALS,
     CONF_MIN_INTERVAL,
+    CONF_NAMES,
     CONF_PASSWORD,
     CONF_PORT,
     CONF_PREFIX,
@@ -36,17 +39,20 @@ from .const import (
     CONTROL_DOMAINS,
     DEFAULT_CLIMATE_MAX,
     DEFAULT_CLIMATE_MIN,
+    DEFAULT_HEARTBEAT,
     DEFAULT_MIN_INTERVAL,
     DEFAULT_PORT,
     DEFAULT_PREFIX,
     DEFAULT_TTL,
     DEFAULT_WS_PATH,
     DOMAIN,
+    FORMAT_FULL,
+    FORMAT_HUB,
     PROTOCOL_TCP,
     PROTOCOL_WS,
     SENSOR_DOMAINS,
 )
-from .logic import PREFIX_RE, SITE_ID_RE, cloudflare_headers
+from .logic import NAME_RE, PREFIX_RE, SITE_ID_RE, cloudflare_headers, slugify
 from .transport import async_test_connection
 
 
@@ -62,39 +68,85 @@ def _number(min_: float, max_: float, step: float, unit: str) -> selector.Number
     )
 
 
-def _options_schema(defaults: Mapping[str, Any]) -> dict[Any, Any]:
+def _options_schema(defaults: Mapping[str, Any], hub: bool) -> dict[Any, Any]:
     """Schema fields shared by setup and options flow."""
-    return {
+    schema: dict[Any, Any] = {
         vol.Optional(
             CONF_SENSORS, default=list(defaults.get(CONF_SENSORS, []))
         ): selector.EntitySelector(
             selector.EntitySelectorConfig(domain=SENSOR_DOMAINS, multiple=True)
         ),
-        vol.Optional(
-            CONF_CONTROLS, default=list(defaults.get(CONF_CONTROLS, []))
-        ): selector.EntitySelector(
+    }
+    if not hub:
+        schema[
+            vol.Optional(CONF_CONTROLS, default=list(defaults.get(CONF_CONTROLS, [])))
+        ] = selector.EntitySelector(
             selector.EntitySelectorConfig(domain=CONTROL_DOMAINS, multiple=True)
-        ),
-        vol.Required(
-            CONF_TTL, default=defaults.get(CONF_TTL, DEFAULT_TTL)
-        ): _number(5, 3600, 1, "s"),
+        )
+        schema[
+            vol.Required(CONF_TTL, default=defaults.get(CONF_TTL, DEFAULT_TTL))
+        ] = _number(5, 3600, 1, "s")
+    schema[
         vol.Required(
             CONF_MIN_INTERVAL,
             default=defaults.get(CONF_MIN_INTERVAL, DEFAULT_MIN_INTERVAL),
-        ): _number(0, 3600, 1, "s"),
-        vol.Required(
-            CONF_CLIMATE_MIN, default=defaults.get(CONF_CLIMATE_MIN, DEFAULT_CLIMATE_MIN)
-        ): _number(5, 35, 0.5, "°C"),
-        vol.Required(
-            CONF_CLIMATE_MAX, default=defaults.get(CONF_CLIMATE_MAX, DEFAULT_CLIMATE_MAX)
-        ): _number(5, 35, 0.5, "°C"),
-    }
+        )
+    ] = _number(0, 3600, 1, "s")
+    if hub:
+        schema[
+            vol.Required(
+                CONF_HEARTBEAT, default=defaults.get(CONF_HEARTBEAT, DEFAULT_HEARTBEAT)
+            )
+        ] = _number(0, 86400, 1, "s")
+    else:
+        schema[
+            vol.Required(
+                CONF_CLIMATE_MIN,
+                default=defaults.get(CONF_CLIMATE_MIN, DEFAULT_CLIMATE_MIN),
+            )
+        ] = _number(5, 35, 0.5, "°C")
+        schema[
+            vol.Required(
+                CONF_CLIMATE_MAX,
+                default=defaults.get(CONF_CLIMATE_MAX, DEFAULT_CLIMATE_MAX),
+            )
+        ] = _number(5, 35, 0.5, "°C")
+    return schema
+
+
+def _climate_error(options: Mapping[str, Any]) -> bool:
+    return (
+        CONF_CLIMATE_MIN in options
+        and CONF_CLIMATE_MAX in options
+        and options[CONF_CLIMATE_MIN] >= options[CONF_CLIMATE_MAX]
+    )
+
+
+def _names_schema(sensors: list[str], current: Mapping[str, str]) -> vol.Schema:
+    return vol.Schema(
+        {
+            vol.Required(
+                eid, default=current.get(eid) or slugify(eid.split(".", 1)[1])
+            ): str
+            for eid in sensors
+        }
+    )
+
+
+def _names_error(names: Mapping[str, str]) -> str | None:
+    values = [v.strip() for v in names.values()]
+    if not all(NAME_RE.match(v) for v in values):
+        return "invalid_name"
+    if len(set(values)) != len(values):
+        return "duplicate_name"
+    return None
 
 
 def _normalize(options: Mapping[str, Any]) -> dict[str, Any]:
     result = dict(options)
-    result[CONF_TTL] = int(result[CONF_TTL])
-    result[CONF_MIN_INTERVAL] = int(result[CONF_MIN_INTERVAL])
+    for key in (CONF_TTL, CONF_MIN_INTERVAL, CONF_HEARTBEAT):
+        if key in result:
+            result[key] = int(result[key])
     return result
 
 
@@ -175,6 +227,7 @@ class WattisBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
 
     def __init__(self) -> None:
         self._data: dict[str, Any] = {}
+        self._options: dict[str, Any] = {}
 
     @staticmethod
     @callback
@@ -199,6 +252,7 @@ class WattisBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_SITE_ID: site_id,
                     CONF_PREFIX: prefix,
                     CONF_CONNECTION: user_input[CONF_CONNECTION],
+                    CONF_FORMAT: user_input[CONF_FORMAT],
                 }
                 if user_input[CONF_CONNECTION] == CONNECTION_REMOTE:
                     return await self.async_step_remote()
@@ -211,6 +265,15 @@ class WattisBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
                 vol.Required(
                     CONF_PREFIX, default=defaults.get(CONF_PREFIX, DEFAULT_PREFIX)
                 ): str,
+                vol.Required(
+                    CONF_FORMAT, default=defaults.get(CONF_FORMAT, FORMAT_HUB)
+                ): selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=[FORMAT_HUB, FORMAT_FULL],
+                        translation_key="topic_format",
+                        mode=selector.SelectSelectorMode.LIST,
+                    )
+                ),
                 vol.Required(
                     CONF_CONNECTION,
                     default=defaults.get(CONF_CONNECTION, CONNECTION_REMOTE),
@@ -246,19 +309,47 @@ class WattisBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
+        hub = self._data[CONF_FORMAT] == FORMAT_HUB
         if user_input is not None:
-            if user_input[CONF_CLIMATE_MIN] >= user_input[CONF_CLIMATE_MAX]:
+            if _climate_error(user_input):
                 errors["base"] = "climate_range"
             else:
-                return self.async_create_entry(
-                    title=f"WattIs {self._data[CONF_SITE_ID]}",
-                    data=self._data,
-                    options=_normalize(user_input),
-                )
+                self._options = _normalize(user_input)
+                if self._options.get(CONF_SENSORS):
+                    return await self.async_step_names()
+                return self._create()
         return self.async_show_form(
             step_id="entities",
-            data_schema=vol.Schema(_options_schema(user_input or {})),
+            data_schema=vol.Schema(_options_schema(user_input or {}, hub)),
             errors=errors,
+        )
+
+    async def async_step_names(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Name of each sensor as it appears in the topic."""
+        sensors: list[str] = self._options[CONF_SENSORS]
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            error = _names_error(user_input)
+            if error is None:
+                self._options[CONF_NAMES] = {
+                    eid: user_input[eid].strip() for eid in sensors
+                }
+                return self._create()
+            errors["base"] = error
+        return self.async_show_form(
+            step_id="names",
+            data_schema=_names_schema(sensors, user_input or {}),
+            errors=errors,
+        )
+
+    @callback
+    def _create(self) -> ConfigFlowResult:
+        return self.async_create_entry(
+            title=f"WattIs {self._data[CONF_SITE_ID]}",
+            data=self._data,
+            options=self._options,
         )
 
     async def async_step_reconfigure(
@@ -285,29 +376,54 @@ class WattisBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class WattisBridgeOptionsFlow(OptionsFlow):
-    """Change entity selection, limits and per-sensor intervals later."""
+    """Change entity selection, names, limits and per-sensor intervals later."""
 
     def __init__(self) -> None:
         self._options: dict[str, Any] = {}
+
+    @property
+    def _hub(self) -> bool:
+        return self.config_entry.data.get(CONF_FORMAT, FORMAT_FULL) == FORMAT_HUB
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
-            if user_input[CONF_CLIMATE_MIN] >= user_input[CONF_CLIMATE_MAX]:
+            if _climate_error(user_input):
                 errors["base"] = "climate_range"
             else:
                 self._options = _normalize(user_input)
                 if self._options.get(CONF_SENSORS):
-                    return await self.async_step_intervals()
+                    return await self.async_step_names()
+                self._options[CONF_NAMES] = {}
                 self._options[CONF_INTERVALS] = {}
                 return self.async_create_entry(data=self._options)
 
         defaults = user_input or self.config_entry.options
         return self.async_show_form(
             step_id="init",
-            data_schema=vol.Schema(_options_schema(defaults)),
+            data_schema=vol.Schema(_options_schema(defaults, self._hub)),
+            errors=errors,
+        )
+
+    async def async_step_names(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        sensors: list[str] = self._options[CONF_SENSORS]
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            error = _names_error(user_input)
+            if error is None:
+                self._options[CONF_NAMES] = {
+                    eid: user_input[eid].strip() for eid in sensors
+                }
+                return await self.async_step_intervals()
+            errors["base"] = error
+        current = user_input or self.config_entry.options.get(CONF_NAMES, {})
+        return self.async_show_form(
+            step_id="names",
+            data_schema=_names_schema(sensors, current),
             errors=errors,
         )
 

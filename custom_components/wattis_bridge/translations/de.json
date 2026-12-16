@@ -7,10 +7,12 @@
         "data": {
           "site_id": "Standort-ID",
           "prefix": "Topic-Präfix",
-          "connection": "Verbindung zur Zentrale"
+          "connection": "Verbindung zur Zentrale",
+          "topic_format": "Topic-Format"
         },
         "data_description": {
-          "site_id": "Kleinbuchstaben, Ziffern, - und _ (z. B. jan, rathaus, schule). Erscheint im Topic: Präfix/ID/..."
+          "site_id": "Kleinbuchstaben, Ziffern, - und _ (z. B. jan, rathaus, schule). Erscheint im Topic: Präfix/ID/...",
+          "topic_format": "Hub: nur Messwerte, Topic Präfix/ID/Name, Zeitstempel ISO, ohne Retain und ohne Steuerung (so erwartet es der WattIs-Hub). Voll: mit Status, Beschreibungen und Steuerung."
         }
       },
       "remote": {
@@ -41,11 +43,13 @@
           "ttl": "Befehle gültig für",
           "min_interval": "Standard-Mindestabstand pro Sensor",
           "climate_min": "Solltemperatur Minimum",
-          "climate_max": "Solltemperatur Maximum"
+          "climate_max": "Solltemperatur Maximum",
+          "heartbeat": "Wiederholung aller Werte"
         },
         "data_description": {
           "ttl": "Befehle mit älterem Zeitstempel werden verworfen.",
-          "min_interval": "Schutz vor zu vielen Nachrichten. 0 = jede Änderung sofort. Pro Sensor änderbar (Optionen)."
+          "min_interval": "Schutz vor zu vielen Nachrichten. 0 = jede Änderung sofort. Pro Sensor änderbar (Optionen).",
+          "heartbeat": "Nur beim Hub-Format. Sendet alle Werte regelmäßig neu, damit auch unveränderte Sensoren sichtbar bleiben. 0 = aus."
         }
       },
       "reconfigure": {
@@ -61,6 +65,10 @@
           "cf_client_id": "Cloudflare Client ID (optional)",
           "cf_client_secret": "Cloudflare Client Secret (optional)"
         }
+      },
+      "names": {
+        "title": "Namen der Messwerte",
+        "description": "Name, unter dem jeder Sensor im Topic erscheint (Kleinbuchstaben, Ziffern, _). Beim WattIs-Hub zum Beispiel hausverbrauch_w, zaehler_bezug_kwh, info_flaeche_m2, info_personen."
       }
     },
     "error": {
@@ -68,7 +76,9 @@
       "invalid_prefix": "Nur Kleinbuchstaben, Ziffern, -, _ und / erlaubt.",
       "climate_range": "Das Minimum muss kleiner als das Maximum sein.",
       "cannot_connect": "Keine Verbindung zur Zentrale. Adresse, Port, TLS, Protokoll und ggf. Cloudflare-Token prüfen.",
-      "invalid_auth": "Benutzer oder Passwort wurden abgelehnt."
+      "invalid_auth": "Benutzer oder Passwort wurden abgelehnt.",
+      "invalid_name": "Nur Kleinbuchstaben, Ziffern und _ (max. 64 Zeichen).",
+      "duplicate_name": "Jeder Name darf nur einmal vorkommen."
     },
     "abort": {
       "already_configured": "Dieser Standort ist bereits eingerichtet.",
@@ -86,7 +96,8 @@
           "ttl": "Befehle gültig für",
           "min_interval": "Standard-Mindestabstand pro Sensor",
           "climate_min": "Solltemperatur Minimum",
-          "climate_max": "Solltemperatur Maximum"
+          "climate_max": "Solltemperatur Maximum",
+          "heartbeat": "Wiederholung aller Werte"
         },
         "data_description": {
           "ttl": "Befehle mit älterem Zeitstempel werden verworfen.",
@@ -96,10 +107,16 @@
       "intervals": {
         "title": "Mindestabstand pro Sensor",
         "description": "Leer lassen = Standard ({default} s). Sekunden zwischen zwei Nachrichten dieses Sensors."
+      },
+      "names": {
+        "title": "Namen der Messwerte",
+        "description": "Name, unter dem jeder Sensor im Topic erscheint (Kleinbuchstaben, Ziffern, _). Beim WattIs-Hub zum Beispiel hausverbrauch_w, zaehler_bezug_kwh, info_flaeche_m2, info_personen."
       }
     },
     "error": {
-      "climate_range": "Das Minimum muss kleiner als das Maximum sein."
+      "climate_range": "Das Minimum muss kleiner als das Maximum sein.",
+      "invalid_name": "Nur Kleinbuchstaben, Ziffern und _ (max. 64 Zeichen).",
+      "duplicate_name": "Jeder Name darf nur einmal vorkommen."
     }
   },
   "selector": {
@@ -113,6 +130,12 @@
       "options": {
         "tcp": "MQTT (TCP)",
         "websockets": "MQTT über WebSocket"
+      }
+    },
+    "topic_format": {
+      "options": {
+        "hub": "Hub (nur Messwerte, wie vom WattIs-Hub erwartet)",
+        "full": "Voll (mit Status, Beschreibungen und Steuerung)"
       }
     }
   }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 import json
 import math
 import re
@@ -10,6 +11,7 @@ from typing import Any
 
 SITE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 PREFIX_RE = re.compile(r"^[a-z0-9][a-z0-9_/-]{0,63}$")
+NAME_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 
 _ON_OFF = {"on": "turn_on", "off": "turn_off", "toggle": "toggle"}
 
@@ -44,10 +46,24 @@ def slugify(text: str) -> str:
     return slug or "entity"
 
 
-def build_alias_map(entity_ids: list[str]) -> dict[str, str]:
-    """Return alias -> entity_id. Alias is the object id, suffixed on clashes."""
+def build_alias_map(
+    entity_ids: list[str], overrides: dict[str, str] | None = None
+) -> dict[str, str]:
+    """Return alias -> entity_id.
+
+    Valid, unique overrides win. All others get their object id, suffixed on clashes.
+    """
+    overrides = overrides or {}
+    ids = sorted(set(entity_ids))
     result: dict[str, str] = {}
-    for entity_id in sorted(set(entity_ids)):
+    for entity_id in ids:
+        name = overrides.get(entity_id)
+        if name and NAME_RE.match(name) and name not in result:
+            result[name] = entity_id
+    named = set(result.values())
+    for entity_id in ids:
+        if entity_id in named:
+            continue
         domain, _, object_id = entity_id.partition(".")
         alias = slugify(object_id)
         if alias in result:
@@ -58,6 +74,11 @@ def build_alias_map(entity_ids: list[str]) -> dict[str, str]:
             counter += 1
         result[alias] = entity_id
     return result
+
+
+def iso_utc(ts: float) -> str:
+    """Unix time as ISO 8601 UTC with Z, e.g. 2026-12-16T11:30:00Z."""
+    return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _is_number(value: Any) -> bool:

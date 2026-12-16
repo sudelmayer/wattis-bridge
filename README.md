@@ -28,8 +28,11 @@ Die Einrichtung hat drei Schritte: Standort und Verbindungsart, bei *direkt* die
 | Protokoll, WebSocket-Pfad | *MQTT (TCP)* oder *MQTT über WebSocket* (Pfad Standard `/`) |
 | Cloudflare Client ID / Secret | Optional, nur bei einem Cloudflare-Tunnel mit Access-Service-Token. Werden bei WebSocket als Header `CF-Access-Client-Id` und `CF-Access-Client-Secret` mitgeschickt |
 | Standort-ID | z. B. `jan`, `rathaus`, `schule` (Kleinbuchstaben, Ziffern, `-`, `_`) |
-| Topic-Präfix | Standard `standort` |
-| Sensoren | `sensor.*` und `binary_sensor.*`, die veröffentlicht werden |
+| Topic-Präfix | Standard `wattis` |
+| Topic-Format | *Hub* (Standard) oder *Voll*, siehe unten |
+| Sensoren | `sensor.*`, `binary_sensor.*`, `input_number.*` und `number.*`, die veröffentlicht werden |
+| Namen der Messwerte | Eigener Schritt: Name jedes Sensors im Topic (Kleinbuchstaben, Ziffern, `_`), z. B. `hausverbrauch_w` |
+| Wiederholung aller Werte | Nur Hub-Format. Standard 300 s, sendet alle Werte regelmäßig neu. 0 = aus |
 | Schaltbare Entitäten | `light.*`, `switch.*`, `climate.*`, die die Zentrale steuern darf |
 | Befehle gültig für | Standard 60 s, ältere Befehle werden verworfen |
 | Mindestabstand | Standard 10 s pro Sensor, danach wird der letzte Wert gesendet. Unter *Konfigurieren* zusätzlich pro Sensor einstellbar (leer = Standard, 0 = jede Änderung sofort) |
@@ -52,7 +55,19 @@ Der Broker bietet zusätzlich einen WebSocket-Listener an, und die Tunnel-Route 
 
 **Über lokales MQTT:** Die Integration schreibt ins lokale MQTT von HA, und eine Mosquitto-Bridge schiebt die Topics zur Zentrale (siehe unten). Das puffert bei Ausfall am zuverlässigsten (`cleansession false`).
 
-## Topics
+## Topic-Format
+
+**Hub** (Standard) ist das Format des WattIs-Hubs: nur Messwerte, keine Steuerung, nichts retained.
+
+| Topic | Payload |
+|---|---|
+| `<präfix>/<id>/<name>` | `{"ts": "2026-12-16T11:30:00Z", "value": 1234.5, "unit": "W"}` (QoS 1, kein Retain) |
+
+`ts` ist die UTC-Zeit der letzten Änderung. Nicht numerische Werte werden übersprungen. Quiet gewordene Sensoren erscheinen durch die Wiederholung alle 300 s (einstellbar) weiter im Hub.
+
+**Voll** ist das Format unten mit Status, Beschreibungen, Rückmeldungen und Steuerung. Es ist nur sinnvoll, wenn der Broker die Zusatz-Topics verträgt.
+
+## Topics (Format *Voll*)
 
 Der Name `<name>` ist die Objekt-ID der Entität (`light.buero_lampe` → `buero_lampe`). Bei Namensgleichheit wird die Domain angehängt. **Wer eine Entität umbenennt, ändert ihr Topic.**
 
@@ -140,4 +155,4 @@ pytest
 
 Die Befehlslogik steht in `logic.py` ohne HA-Abhängigkeit, die Tests dazu laufen auch ohne HA.
 
-Getestet: 78 Tests mit gemocktem MQTT, dazu ein Lauf der direkten Verbindung gegen einen echten Broker (Veröffentlichen, Befehl empfangen, Verbindungstest).
+Getestet: 88 Tests mit gemocktem MQTT, dazu ein Lauf der direkten Verbindung gegen einen echten Broker (Veröffentlichen, Befehl empfangen, Verbindungstest).
