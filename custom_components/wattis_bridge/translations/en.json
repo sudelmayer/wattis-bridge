@@ -10,7 +10,7 @@
           "connection": "Connection to the central broker"
         },
         "data_description": {
-          "site_id": "Lowercase letters, digits, - and _ (e.g. jan, town-hall). Appears in the topic: <prefix>/<id>/..."
+          "site_id": "Lowercase letters, digits, - and _ (e.g. jan, town-hall). Appears in the topic: prefix/id/..."
         }
       },
       "remote": {

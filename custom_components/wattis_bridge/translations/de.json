@@ -10,7 +10,7 @@
           "connection": "Verbindung zur Zentrale"
         },
         "data_description": {
-          "site_id": "Kleinbuchstaben, Ziffern, - und _ (z. B. jan, rathaus, schule). Erscheint im Topic: <Präfix>/<ID>/..."
+          "site_id": "Kleinbuchstaben, Ziffern, - und _ (z. B. jan, rathaus, schule). Erscheint im Topic: Präfix/ID/..."
         }
       },
       "remote": {
