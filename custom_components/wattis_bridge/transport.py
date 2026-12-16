@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import asyncio
+import base64
 from collections.abc import Awaitable, Callable
 import logging
+import os
 import ssl
 import threading
 from typing import Any
@@ -256,6 +258,110 @@ def _topic_matches(pattern: str, topic: str) -> bool:
     return len(p_parts) == len(t_parts)
 
 
+# HTTP status of the WebSocket upgrade -> error key for the setup form
+UPGRADE_BAD_GATEWAY = {502, 503, 504}
+UPGRADE_ACCESS_DENIED = {301, 302, 303, 307, 308, 401, 403}
+MAX_RESPONSE_HEAD = 16384
+# Response headers worth logging (never the request headers: they hold the token)
+LOG_HEADERS = ("server", "cf-ray", "cf-mitigated", "location", "content-type")
+
+
+def classify_upgrade_status(status: int) -> str | None:
+    """Map the status of the upgrade response to an error key (None = go on)."""
+    if status == 101:
+        return None
+    if status in UPGRADE_BAD_GATEWAY:
+        return "bad_gateway"
+    if status in UPGRADE_ACCESS_DENIED:
+        return "access_denied"
+    return "handshake_failed"
+
+
+async def async_probe_websocket(
+    host: str,
+    port: int,
+    tls: bool,
+    path: str = "/",
+    headers: dict[str, str] | None = None,
+    timeout: float = CONNECT_TIMEOUT,
+    ssl_context: ssl.SSLContext | None = None,
+) -> tuple[str | None, str]:
+    """Send the WebSocket upgrade request and read the status.
+
+    Returns (error key or None, detail text for the log). Connection
+    problems before any HTTP answer give "cannot_connect".
+    """
+    if tls and ssl_context is None:
+        ssl_context = await asyncio.get_running_loop().run_in_executor(
+            None, ssl.create_default_context
+        )
+    path = path or "/"
+    if not path.startswith("/"):
+        path = "/" + path
+    default_port = 443 if tls else 80
+    host_header = host if port == default_port else f"{host}:{port}"
+    key = base64.b64encode(os.urandom(16)).decode()
+    lines = [
+        f"GET {path} HTTP/1.1",
+        f"Host: {host_header}",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        f"Sec-WebSocket-Key: {key}",
+        "Sec-WebSocket-Version: 13",
+        "Sec-WebSocket-Protocol: mqtt",
+    ]
+    lines += [f"{name}: {value}" for name, value in (headers or {}).items()]
+    request = ("\r\n".join(lines) + "\r\n\r\n").encode()
+
+    writer: asyncio.StreamWriter | None = None
+    try:
+        async with asyncio.timeout(timeout):
+            reader, writer = await asyncio.open_connection(
+                host,
+                port,
+                ssl=ssl_context if tls else None,
+                server_hostname=host if tls else None,
+            )
+            writer.write(request)
+            await writer.drain()
+            head = await reader.readuntil(b"\r\n\r\n")
+    except asyncio.LimitOverrunError:
+        return "handshake_failed", "response header too long"
+    except asyncio.IncompleteReadError as err:
+        if not err.partial:
+            return "cannot_connect", "connection closed without HTTP response"
+        head = err.partial
+    except TimeoutError:
+        return "cannot_connect", f"no HTTP response within {timeout}s"
+    except ssl.SSLError as err:
+        return "cannot_connect", f"TLS error: {err}"
+    except OSError as err:
+        return "cannot_connect", f"connection failed: {err}"
+    finally:
+        if writer is not None:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (OSError, ssl.SSLError):
+                pass
+
+    text = head[:MAX_RESPONSE_HEAD].decode("latin-1", errors="replace")
+    status_line, _, rest = text.partition("\r\n")
+    parts = status_line.split(" ", 2)
+    if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
+        return "handshake_failed", f"not an HTTP response: {status_line[:80]!r}"
+    status = int(parts[1])
+    shown = []
+    for line in rest.split("\r\n"):
+        name, sep, value = line.partition(":")
+        if sep and name.strip().lower() in LOG_HEADERS:
+            shown.append(f"{name.strip()}={value.strip()[:120]}")
+    detail = status_line.strip()
+    if shown:
+        detail += " (" + ", ".join(shown) + ")"
+    return classify_upgrade_status(status), detail
+
+
 async def async_test_connection(
     hass: HomeAssistant,
     host: str,
@@ -267,7 +373,48 @@ async def async_test_connection(
     ws_path: str = "/",
     headers: dict[str, str] | None = None,
 ) -> str | None:
-    """Try to connect once; return None on success or an error key."""
+    """Try to connect once; return None on success or an error key.
+
+    With WebSocket the HTTP upgrade is checked first, so a gateway error
+    of the tunnel or a refused Cloudflare token gets its own error key.
+    """
+    if websockets:
+        error, detail = await async_probe_websocket(
+            host, port, tls, ws_path, headers
+        )
+        if error is not None:
+            _LOGGER.warning(
+                "WebSocket upgrade to %s:%s%s failed (%s): %s",
+                host,
+                port,
+                ws_path or "/",
+                error,
+                detail,
+            )
+            return error
+        _LOGGER.debug("WebSocket upgrade to %s:%s ok: %s", host, port, detail)
+    error = await _async_test_mqtt(
+        hass, host, port, tls, username, password, websockets, ws_path, headers
+    )
+    if error is not None:
+        _LOGGER.warning(
+            "MQTT connection test to %s:%s failed: %s", host, port, error
+        )
+    return error
+
+
+async def _async_test_mqtt(
+    hass: HomeAssistant,
+    host: str,
+    port: int,
+    tls: bool,
+    username: str | None,
+    password: str | None,
+    websockets: bool,
+    ws_path: str,
+    headers: dict[str, str] | None,
+) -> str | None:
+    """MQTT CONNECT with paho; return None on success or an error key."""
     import paho.mqtt.client as paho  # noqa: PLC0415
 
     result: dict[str, str | None] = {}

@@ -32,7 +32,9 @@
         "data_description": {
           "protocol": "MQTT (TCP) or MQTT over WebSocket. For Cloudflare without your own container: WebSocket, port 443, TLS on.",
           "ws_path": "WebSocket only. Default /.",
-          "cf_client_id": "Only for Cloudflare Access (service token). Sent as a header with WebSocket."
+          "cf_client_id": "Only for Cloudflare Access (service token). Sent as a header with WebSocket.",
+          "cf_client_secret": "After an error the field stays empty. Leave it empty to keep the last value entered.",
+          "password": "After an error the field stays empty. Leave it empty to keep the last value entered."
         }
       },
       "entities": {
@@ -64,6 +66,10 @@
           "ws_path": "WebSocket path",
           "cf_client_id": "Cloudflare Client ID (optional)",
           "cf_client_secret": "Cloudflare Client Secret (optional)"
+        },
+        "data_description": {
+          "cf_client_secret": "Leave empty to keep the stored value.",
+          "password": "Leave empty to keep the stored value."
         }
       },
       "names": {
@@ -87,6 +93,9 @@
       "climate_range": "The minimum must be lower than the maximum.",
       "cannot_connect": "Cannot reach the central broker. Check address, port, TLS, protocol and, if used, the Cloudflare token.",
       "invalid_auth": "Username or password rejected.",
+      "bad_gateway": "Cloudflare lets the request through, but the tunnel cannot reach the broker (HTTP 502/503/504). Check the tunnel route and the WebSocket listener of the broker. Details in the Home Assistant log.",
+      "access_denied": "Cloudflare Access refused the request (HTTP 401/403 or redirect to login). Check client ID and secret of the service token and the Access policy.",
+      "handshake_failed": "The WebSocket handshake failed (unexpected HTTP answer). Check the WebSocket path. Details in the Home Assistant log.",
       "invalid_name": "Only lowercase letters, digits and _ (max. 64 characters).",
       "duplicate_name": "Each name may only be used once."
     },

@@ -47,7 +47,20 @@ Der Broker bietet zusätzlich einen WebSocket-Listener an, und die Tunnel-Route 
 - Broker (`mosquitto.conf`): `listener 9001` und `protocol websockets` (hinter dem Tunnel ohne TLS, das macht Cloudflare).
 - Tunnel-Route: `https://<host>` → `http://mosquitto:9001`. Dazu eine Access-Anwendung mit Service-Auth-Richtlinie für den Service-Token.
 - Integration: Host `<host>`, Port `443`, TLS an, Protokoll *MQTT über WebSocket*, Client ID und Secret des Service-Tokens, dazu der MQTT-Login. Das Secret liegt im Config-Speicher von HA und damit auch in HA-Backups.
-- Ein falscher Token und ein falsches MQTT-Passwort melden beide "keine Verbindung". Dann zuerst den Token prüfen.
+- Ab 0.3.2 prüft der Verbindungstest bei WebSocket zuerst den HTTP-Upgrade und meldet gezielt:
+  - *Tunnel erreicht den Broker nicht* (HTTP 502/503/504): Cloudflare lässt durch, aber `cloudflared` kommt nicht an den WebSocket-Listener (Route, Containername, Docker-Netz, `listener 9001`/`protocol websockets`).
+  - *Cloudflare Access hat abgelehnt* (HTTP 401/403 oder Weiterleitung zum Login): Service-Token oder Access-Richtlinie.
+  - *WebSocket-Aufbau fehlgeschlagen* (andere Antwort, z. B. 400/404): meist falscher WebSocket-Pfad.
+  - Erst nach erfolgreichem Upgrade (HTTP 101) folgt der MQTT-Login. *Benutzer oder Passwort abgelehnt* betrifft dann den Login am Broker.
+- Statuszeile und einige Antwort-Header (`Server`, `CF-RAY`, `Location`) stehen als Warnung im HA-Log (`custom_components.wattis_bridge.transport`). Der Token wird nicht geloggt.
+- Ohne HA lässt sich der Upgrade so prüfen (101 = Broker erreicht; danach hängt curl bis zum Timeout, das ist normal):
+
+  ```bash
+  curl -sS -o /dev/null -D - --http1.1 --max-time 8 https://<host>/ \
+    -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" \
+    -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" -H "Sec-WebSocket-Protocol: mqtt" \
+    -H "CF-Access-Client-Id: <id>" -H "CF-Access-Client-Secret: <secret>"
+  ```
 
 ## Verbindungsarten
 
@@ -149,6 +162,7 @@ Bei der Einrichtung (und später unter Konfigurieren) lassen sich Fläche, Perso
 - Befehle sind nur kurz gültig und dürfen nicht retained sein.
 - Die Integration veröffentlicht nichts außer den ausgewählten Sensoren und dem Zustand der schaltbaren Entitäten.
 - Alte retained-Nachrichten bleiben auf dem Broker, wenn eine Entität aus der Auswahl entfernt wird. Auf dem Broker löschen (leere retained Nachricht senden).
+- MQTT-Passwort und Cloudflare-Secret werden im Formular nie vorbelegt (ab 0.3.2), sie gehen also nicht an den Browser zurück. Leer lassen heißt: nach einem Fehler gilt der zuletzt eingegebene Wert, bei *Neu konfigurieren* der gespeicherte.
 
 ## Entwicklung
 

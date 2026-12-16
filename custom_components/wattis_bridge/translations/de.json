@@ -32,7 +32,9 @@
         "data_description": {
           "protocol": "MQTT (TCP) oder MQTT über WebSocket. Für Cloudflare ohne eigenen Container: WebSocket, Port 443, TLS an.",
           "ws_path": "Nur bei WebSocket. Standard /.",
-          "cf_client_id": "Nur bei Cloudflare Access (Service-Token). Wird bei WebSocket als Header mitgeschickt."
+          "cf_client_id": "Nur bei Cloudflare Access (Service-Token). Wird bei WebSocket als Header mitgeschickt.",
+          "cf_client_secret": "Nach einem Fehler bleibt das Feld leer. Leer lassen übernimmt den zuletzt eingegebenen Wert.",
+          "password": "Nach einem Fehler bleibt das Feld leer. Leer lassen übernimmt den zuletzt eingegebenen Wert."
         }
       },
       "entities": {
@@ -64,6 +66,10 @@
           "ws_path": "WebSocket-Pfad",
           "cf_client_id": "Cloudflare Client ID (optional)",
           "cf_client_secret": "Cloudflare Client Secret (optional)"
+        },
+        "data_description": {
+          "cf_client_secret": "Leer lassen behält den gespeicherten Wert.",
+          "password": "Leer lassen behält den gespeicherten Wert."
         }
       },
       "names": {
@@ -87,6 +93,9 @@
       "climate_range": "Das Minimum muss kleiner als das Maximum sein.",
       "cannot_connect": "Keine Verbindung zur Zentrale. Adresse, Port, TLS, Protokoll und ggf. Cloudflare-Token prüfen.",
       "invalid_auth": "Benutzer oder Passwort wurden abgelehnt.",
+      "bad_gateway": "Cloudflare lässt durch, aber der Tunnel erreicht den Broker nicht (HTTP 502/503/504). Tunnel-Route und WebSocket-Listener des Brokers prüfen. Details im Home-Assistant-Log.",
+      "access_denied": "Cloudflare Access hat abgelehnt (HTTP 401/403 oder Weiterleitung zum Login). Client ID und Secret des Service-Tokens und die Access-Richtlinie prüfen.",
+      "handshake_failed": "Der WebSocket-Aufbau ist fehlgeschlagen (unerwartete HTTP-Antwort). WebSocket-Pfad prüfen. Details im Home-Assistant-Log.",
       "invalid_name": "Nur Kleinbuchstaben, Ziffern und _ (max. 64 Zeichen).",
       "duplicate_name": "Jeder Name darf nur einmal vorkommen."
     },

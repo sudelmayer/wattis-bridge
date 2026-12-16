@@ -195,17 +195,14 @@ def _remote_schema(defaults: Mapping[str, Any]) -> vol.Schema:
                 CONF_WS_PATH, default=defaults.get(CONF_WS_PATH, DEFAULT_WS_PATH)
             ): str,
             vol.Optional(CONF_CF_ID, default=defaults.get(CONF_CF_ID, "")): str,
-            vol.Optional(
-                CONF_CF_SECRET, default=defaults.get(CONF_CF_SECRET, "")
-            ): selector.TextSelector(
+            # Secrets never get a default: the form would send them to the browser
+            vol.Optional(CONF_CF_SECRET): selector.TextSelector(
                 selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
             ),
             vol.Optional(
                 CONF_USERNAME, default=defaults.get(CONF_USERNAME, "")
             ): str,
-            vol.Optional(
-                CONF_PASSWORD, default=defaults.get(CONF_PASSWORD, "")
-            ): selector.TextSelector(
+            vol.Optional(CONF_PASSWORD): selector.TextSelector(
                 selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
             ),
         }
@@ -224,6 +221,21 @@ def _clean_remote(user_input: Mapping[str, Any]) -> dict[str, Any]:
         CONF_CF_ID: user_input.get(CONF_CF_ID, "").strip(),
         CONF_CF_SECRET: user_input.get(CONF_CF_SECRET, "").strip(),
     }
+
+
+SECRET_KEYS = (CONF_PASSWORD, CONF_CF_SECRET)
+
+
+def _keep_secrets(conf: dict[str, Any], known: dict[str, str]) -> None:
+    """Fill empty secret fields from known values, then remember the result.
+
+    The form shows secrets empty, so an empty field means "unchanged":
+    the last attempt in this flow, or the stored entry on reconfigure.
+    """
+    for key in SECRET_KEYS:
+        if not conf.get(key) and known.get(key):
+            conf[key] = known[key]
+        known[key] = conf.get(key, "")
 
 
 async def _test_remote(hass: Any, conf: Mapping[str, Any]) -> str | None:
@@ -247,6 +259,7 @@ class WattisBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
 
     def __init__(self) -> None:
         self._data: dict[str, Any] = {}
+        self._secrets: dict[str, str] = {}
         self._options: dict[str, Any] = {}
 
     @staticmethod
@@ -314,6 +327,7 @@ class WattisBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             conf = _clean_remote(user_input)
+            _keep_secrets(conf, self._secrets)
             error = await _test_remote(self.hass, conf)
             if error is None:
                 self._data.update(conf)
@@ -394,8 +408,11 @@ class WattisBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
         if entry.data.get(CONF_CONNECTION) != CONNECTION_REMOTE:
             return self.async_abort(reason="not_remote")
         errors: dict[str, str] = {}
+        if not self._secrets:
+            self._secrets = {key: entry.data.get(key, "") for key in SECRET_KEYS}
         if user_input is not None:
             conf = _clean_remote(user_input)
+            _keep_secrets(conf, self._secrets)
             error = await _test_remote(self.hass, conf)
             if error is None:
                 return self.async_update_reload_and_abort(

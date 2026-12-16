@@ -403,7 +403,9 @@ async def test_config_flow_remote_errors_keep_form(hass: HomeAssistant) -> None:
         {"site_id": "jan", "prefix": "standort", "connection": "remote", "topic_format": "full"},
     )
     remote = {"host": "x", "port": 1883, "tls": False, "username": "", "password": ""}
-    for error in ("cannot_connect", "invalid_auth"):
+    for error in (
+        "cannot_connect", "invalid_auth", "bad_gateway", "access_denied", "handshake_failed"
+    ):
         with patch(f"{PKG}.config_flow.async_test_connection", return_value=error):
             bad = await hass.config_entries.flow.async_configure(
                 result["flow_id"], remote
@@ -781,3 +783,118 @@ async def test_options_flow_hub_info_step(hass: HomeAssistant) -> None:
         result = await hass.config_entries.options.async_configure(result["flow_id"], {})
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["data"]["info"] == {"flaeche_m2": 120.0, "personen": 5.0}
+
+
+# --- secrets in the remote form ----------------------------------------------
+
+REMOTE_WS = {
+    "host": "wattis-ws.example.cc",
+    "port": 443,
+    "tls": True,
+    "protocol": "websockets",
+    "ws_path": "/",
+    "cf_client_id": "abc.access",
+    "cf_client_secret": "cf-secret",
+    "username": "jan",
+    "password": "mqtt-pw",
+}
+
+
+def _schema_defaults(result) -> dict:
+    """Defaults the form would send to the browser."""
+    out = {}
+    for key in result["data_schema"].schema:
+        default = key.default() if callable(key.default) else None
+        if default is not None:
+            out[str(key)] = default
+    return out
+
+
+async def test_remote_form_never_echoes_secrets(hass: HomeAssistant) -> None:
+    result = await _start_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {"site_id": "jan", "prefix": "standort", "connection": "remote", "topic_format": "full"},
+    )
+    with patch(
+        f"{PKG}.config_flow.async_test_connection", return_value="bad_gateway"
+    ) as test:
+        bad = await hass.config_entries.flow.async_configure(
+            result["flow_id"], REMOTE_WS
+        )
+        assert bad["errors"] == {"base": "bad_gateway"}
+        defaults = _schema_defaults(bad)
+        assert defaults["host"] == "wattis-ws.example.cc"
+        assert defaults["cf_client_id"] == "abc.access"
+        assert "password" not in defaults
+        assert "cf_client_secret" not in defaults
+
+        # retry with the secret fields left empty: last values are reused
+        retry = {**REMOTE_WS, "password": "", "cf_client_secret": ""}
+        test.return_value = None
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], retry
+        )
+    assert result["step_id"] == "entities"
+    args = test.call_args
+    assert args.args[5] == "mqtt-pw"
+    assert args.kwargs["headers"]["CF-Access-Client-Secret"] == "cf-secret"
+    with patch(f"{PKG}.async_setup_entry", return_value=True):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], ENTITY_INPUT
+        )
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"sensor.power_total": "power_total"}
+        )
+        await hass.async_block_till_done()
+    assert result["data"]["password"] == "mqtt-pw"
+    assert result["data"]["cf_client_secret"] == "cf-secret"
+
+
+async def test_reconfigure_keeps_stored_secrets_when_empty(hass: HomeAssistant) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"site_id": "jan", "prefix": "standort", "connection": "remote",
+              "topic_format": "full", **REMOTE_WS},
+        options={"sensors": ["sensor.power_total"]},
+    )
+    entry.add_to_hass(hass)
+    result = await entry.start_reconfigure_flow(hass)
+    assert result["step_id"] == "reconfigure"
+    defaults = _schema_defaults(result)
+    assert defaults["username"] == "jan"
+    assert "password" not in defaults
+    assert "cf_client_secret" not in defaults
+
+    change = {**REMOTE_WS, "host": "neu.example.cc", "password": "", "cf_client_secret": ""}
+    with patch(
+        f"{PKG}.config_flow.async_test_connection", return_value=None
+    ) as test, patch(f"{PKG}.async_setup_entry", return_value=True):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], change
+        )
+        await hass.async_block_till_done()
+    assert result["reason"] == "reconfigure_successful"
+    assert test.call_args.args[5] == "mqtt-pw"
+    assert entry.data["host"] == "neu.example.cc"
+    assert entry.data["password"] == "mqtt-pw"
+    assert entry.data["cf_client_secret"] == "cf-secret"
+
+
+async def test_reconfigure_replaces_secret_when_given(hass: HomeAssistant) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"site_id": "jan", "prefix": "standort", "connection": "remote",
+              "topic_format": "full", **REMOTE_WS},
+        options={"sensors": ["sensor.power_total"]},
+    )
+    entry.add_to_hass(hass)
+    result = await entry.start_reconfigure_flow(hass)
+    change = {**REMOTE_WS, "password": "neu-pw", "cf_client_secret": "neu-cf"}
+    with patch(f"{PKG}.config_flow.async_test_connection", return_value=None), patch(
+        f"{PKG}.async_setup_entry", return_value=True
+    ):
+        await hass.config_entries.flow.async_configure(result["flow_id"], change)
+        await hass.async_block_till_done()
+    assert entry.data["password"] == "neu-pw"
+    assert entry.data["cf_client_secret"] == "neu-cf"
