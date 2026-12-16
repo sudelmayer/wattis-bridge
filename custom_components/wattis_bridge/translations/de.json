@@ -69,6 +69,16 @@
       "names": {
         "title": "Namen der Messwerte",
         "description": "Name, unter dem jeder Sensor im Topic erscheint (Kleinbuchstaben, Ziffern, _). Beim WattIs-Hub zum Beispiel hausverbrauch_w, zaehler_bezug_kwh, info_flaeche_m2, info_personen."
+      },
+      "info": {
+        "title": "Stammdaten des Standorts",
+        "description": "Feste Werte für die Zentrale. Leere Felder werden nicht gesendet. Sie gehen als info_flaeche_m2, info_personen, info_pv_kwp und info_speicher_kwh mit jeder Wiederholung raus.",
+        "data": {
+          "flaeche_m2": "Wohn- bzw. Nettogrundfläche",
+          "personen": "Bewohner bzw. Arbeitsplätze",
+          "pv_kwp": "PV-Leistung",
+          "speicher_kwh": "Speichergröße"
+        }
       }
     },
     "error": {
@@ -111,6 +121,16 @@
       "names": {
         "title": "Namen der Messwerte",
         "description": "Name, unter dem jeder Sensor im Topic erscheint (Kleinbuchstaben, Ziffern, _). Beim WattIs-Hub zum Beispiel hausverbrauch_w, zaehler_bezug_kwh, info_flaeche_m2, info_personen."
+      },
+      "info": {
+        "title": "Stammdaten des Standorts",
+        "description": "Feste Werte für die Zentrale. Leere Felder werden nicht gesendet. Sie gehen als info_flaeche_m2, info_personen, info_pv_kwp und info_speicher_kwh mit jeder Wiederholung raus.",
+        "data": {
+          "flaeche_m2": "Wohn- bzw. Nettogrundfläche",
+          "personen": "Bewohner bzw. Arbeitsplätze",
+          "pv_kwp": "PV-Leistung",
+          "speicher_kwh": "Speichergröße"
+        }
       }
     },
     "error": {

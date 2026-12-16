@@ -11,7 +11,7 @@
   "requirements": [
     "paho-mqtt>=2.1.0,<3"
   ],
-  "version": "0.3.0",
+  "version": "0.3.1",
   "after_dependencies": [
     "mqtt"
   ]

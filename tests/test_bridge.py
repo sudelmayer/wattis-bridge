@@ -687,12 +687,20 @@ async def test_config_flow_hub_skips_control_fields_and_asks_names(
     )
     assert bad["errors"] == {"base": "duplicate_name"}
 
+    info = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"sensor.a": "hausverbrauch_w", "sensor.b": "zaehler_bezug_kwh"}
+    )
+    assert info["step_id"] == "info"
+    assert {str(k) for k in info["data_schema"].schema} == {
+        "flaeche_m2", "personen", "pv_kwp", "speicher_kwh"
+    }
     with patch(f"{PKG}.async_setup_entry", return_value=True):
         done = await hass.config_entries.flow.async_configure(
-            result["flow_id"], {"sensor.a": "hausverbrauch_w", "sensor.b": "zaehler_bezug_kwh"}
+            info["flow_id"], {"flaeche_m2": 420, "personen": 4}
         )
         await hass.async_block_till_done()
     assert done["type"] is FlowResultType.CREATE_ENTRY
+    assert done["options"]["info"] == {"flaeche_m2": 420.0, "personen": 4.0}
     assert done["data"]["topic_format"] == "hub"
     assert done["data"]["prefix"] == "wattis"
     assert done["options"]["names"] == {
@@ -700,3 +708,76 @@ async def test_config_flow_hub_skips_control_fields_and_asks_names(
         "sensor.b": "zaehler_bezug_kwh",
     }
     assert done["options"]["heartbeat"] == 300
+
+
+async def test_hub_info_published_with_start_and_heartbeat(hass: HomeAssistant) -> None:
+    entry = make_hub_entry(
+        sensors=[], names={}, heartbeat=60,
+        info={"flaeche_m2": 420.0, "personen": 4.0, "pv_kwp": 9.9},
+    )
+    bridge, tr = await start_bridge(hass, entry)
+    try:
+        sent = {t: p for t, p, _ in published(tr)}
+        assert set(sent) == {
+            f"{HUB_BASE}/info_flaeche_m2",
+            f"{HUB_BASE}/info_personen",
+            f"{HUB_BASE}/info_pv_kwp",
+        }
+        assert sent[f"{HUB_BASE}/info_flaeche_m2"]["unit"] == "m2"
+        assert sent[f"{HUB_BASE}/info_personen"]["unit"] == "Personen"
+        assert sent[f"{HUB_BASE}/info_pv_kwp"]["unit"] == "kWp"
+        assert sent[f"{HUB_BASE}/info_personen"]["value"] == 4.0
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", sent[f"{HUB_BASE}/info_pv_kwp"]["ts"])
+        assert all(not r for _, _, r in published(tr))
+        tr.sent.clear()
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=61))
+        await hass.async_block_till_done()
+        assert len(published(tr)) == 3  # heartbeat works without sensors
+    finally:
+        await bridge.async_stop()
+
+
+async def test_hub_info_skipped_when_sensor_has_same_name(hass: HomeAssistant) -> None:
+    hass.states.async_set("input_number.flaeche", "500", {"unit_of_measurement": "m2"})
+    entry = make_hub_entry(info={"flaeche_m2": 420.0, "personen": 3.0})
+    bridge, tr = await start_bridge(hass, entry)
+    try:
+        sent = {t: p for t, p, _ in published(tr)}
+        assert sent[f"{HUB_BASE}/info_flaeche_m2"]["value"] == 500.0  # sensor wins
+        assert sent[f"{HUB_BASE}/info_personen"]["value"] == 3.0
+    finally:
+        await bridge.async_stop()
+
+
+async def test_full_format_never_sends_info(hass: HomeAssistant) -> None:
+    hass.states.async_set("sensor.power_total", "7")
+    entry = make_entry(info={"flaeche_m2": 420.0})
+    bridge, tr = await start_bridge(hass, entry)
+    try:
+        assert not any("info_" in t for t, _, _ in published(tr))
+    finally:
+        await bridge.async_stop()
+
+
+async def test_options_flow_hub_info_step(hass: HomeAssistant) -> None:
+    hass.states.async_set("sensor.power_total", "7")
+    entry = make_hub_entry(info={"flaeche_m2": 100.0})
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {"sensors": ["sensor.power_total"], "min_interval": 10, "heartbeat": 300},
+    )
+    assert result["step_id"] == "names"
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"sensor.power_total": "hausverbrauch_w"}
+    )
+    assert result["step_id"] == "info"
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"flaeche_m2": 120, "personen": 5}
+    )
+    assert result["step_id"] == "intervals"
+    with patch(f"{PKG}.async_setup_entry", return_value=True):
+        result = await hass.config_entries.options.async_configure(result["flow_id"], {})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"]["info"] == {"flaeche_m2": 120.0, "personen": 5.0}

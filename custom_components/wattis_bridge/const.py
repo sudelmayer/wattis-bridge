@@ -24,6 +24,15 @@ CONF_CF_SECRET = "cf_client_secret"
 CONF_FORMAT = "topic_format"
 CONF_NAMES = "names"
 CONF_HEARTBEAT = "heartbeat"
+CONF_INFO = "info"
+
+# Static site data for the hub: option key -> (topic name, unit)
+INFO_FIELDS = {
+    "flaeche_m2": ("info_flaeche_m2", "m2"),
+    "personen": ("info_personen", "Personen"),
+    "pv_kwp": ("info_pv_kwp", "kWp"),
+    "speicher_kwh": ("info_speicher_kwh", "kWh"),
+}
 
 FORMAT_HUB = "hub"
 FORMAT_FULL = "full"

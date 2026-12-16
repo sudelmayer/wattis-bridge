@@ -139,6 +139,10 @@ mosquitto_sub -t "standort/<id>/ack/#" -v
 
 Danach sollte die Lampe angehen und ein Ack mit `"ok": true` kommen. Mit altem `ts` oder unbekanntem `cmd` passiert nichts, und das Ack nennt den Grund.
 
+## Stammdaten (nur Hub-Format)
+
+Bei der Einrichtung (und später unter Konfigurieren) lassen sich Fläche, Personen, PV-Leistung und Speichergröße eintragen. Leere Felder werden nicht gesendet. Sie gehen als `info_flaeche_m2`, `info_personen`, `info_pv_kwp` und `info_speicher_kwh` beim Start, nach jedem Reconnect und mit jeder Wiederholung (Heartbeat) raus. Gibt es einen Sensor mit demselben Namen, hat der Sensor Vorrang.
+
 ## Sicherheit
 
 - Befehle gelten nur für Entitäten aus der Auswahl. Die Entität steht nie im Payload, nur im Topic-Namen, und wird gegen die Whitelist geprüft.
@@ -155,4 +159,4 @@ pytest
 
 Die Befehlslogik steht in `logic.py` ohne HA-Abhängigkeit, die Tests dazu laufen auch ohne HA.
 
-Getestet: 88 Tests mit gemocktem MQTT, dazu ein Lauf der direkten Verbindung gegen einen echten Broker (Veröffentlichen, Befehl empfangen, Verbindungstest).
+Getestet: 92 Tests mit gemocktem MQTT, dazu ein Lauf der direkten Verbindung gegen einen echten Broker (Veröffentlichen, Befehl empfangen, Verbindungstest).

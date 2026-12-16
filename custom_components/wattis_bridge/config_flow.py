@@ -20,6 +20,7 @@ from .const import (
     CONF_CONTROLS,
     CONF_FORMAT,
     CONF_HEARTBEAT,
+    CONF_INFO,
     CONF_HOST,
     CONF_INTERVALS,
     CONF_MIN_INTERVAL,
@@ -52,6 +53,7 @@ from .const import (
     PROTOCOL_WS,
     SENSOR_DOMAINS,
 )
+from .const import INFO_FIELDS
 from .logic import NAME_RE, PREFIX_RE, SITE_ID_RE, cloudflare_headers, slugify
 from .transport import async_test_connection
 
@@ -112,6 +114,24 @@ def _options_schema(defaults: Mapping[str, Any], hub: bool) -> dict[Any, Any]:
             )
         ] = _number(5, 35, 0.5, "°C")
     return schema
+
+
+def _info_schema(current: Mapping[str, Any]) -> vol.Schema:
+    """Optional static site data; empty fields are not sent."""
+    schema: dict[Any, Any] = {}
+    for key, (_name, unit) in INFO_FIELDS.items():
+        value = current.get(key)
+        schema[
+            vol.Optional(
+                key,
+                description={"suggested_value": value} if value is not None else None,
+            )
+        ] = _number(0, 1000000, 0.1, unit)
+    return vol.Schema(schema)
+
+
+def _clean_info(user_input: Mapping[str, Any]) -> dict[str, float]:
+    return {k: float(v) for k, v in user_input.items() if k in INFO_FIELDS and v is not None}
 
 
 def _climate_error(options: Mapping[str, Any]) -> bool:
@@ -317,7 +337,7 @@ class WattisBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
                 self._options = _normalize(user_input)
                 if self._options.get(CONF_SENSORS):
                     return await self.async_step_names()
-                return self._create()
+                return await self._after_names()
         return self.async_show_form(
             step_id="entities",
             data_schema=vol.Schema(_options_schema(user_input or {}, hub)),
@@ -336,13 +356,27 @@ class WattisBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
                 self._options[CONF_NAMES] = {
                     eid: user_input[eid].strip() for eid in sensors
                 }
-                return self._create()
+                return await self._after_names()
             errors["base"] = error
         return self.async_show_form(
             step_id="names",
             data_schema=_names_schema(sensors, user_input or {}),
             errors=errors,
         )
+
+    async def _after_names(self) -> ConfigFlowResult:
+        if self._data[CONF_FORMAT] == FORMAT_HUB:
+            return await self.async_step_info()
+        return self._create()
+
+    async def async_step_info(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Static site data (area, persons, PV size, storage) for the hub."""
+        if user_input is not None:
+            self._options[CONF_INFO] = _clean_info(user_input)
+            return self._create()
+        return self.async_show_form(step_id="info", data_schema=_info_schema({}))
 
     @callback
     def _create(self) -> ConfigFlowResult:
@@ -398,6 +432,8 @@ class WattisBridgeOptionsFlow(OptionsFlow):
                     return await self.async_step_names()
                 self._options[CONF_NAMES] = {}
                 self._options[CONF_INTERVALS] = {}
+                if self._hub:
+                    return await self.async_step_info()
                 return self.async_create_entry(data=self._options)
 
         defaults = user_input or self.config_entry.options
@@ -418,6 +454,8 @@ class WattisBridgeOptionsFlow(OptionsFlow):
                 self._options[CONF_NAMES] = {
                     eid: user_input[eid].strip() for eid in sensors
                 }
+                if self._hub:
+                    return await self.async_step_info()
                 return await self.async_step_intervals()
             errors["base"] = error
         current = user_input or self.config_entry.options.get(CONF_NAMES, {})
@@ -425,6 +463,20 @@ class WattisBridgeOptionsFlow(OptionsFlow):
             step_id="names",
             data_schema=_names_schema(sensors, current),
             errors=errors,
+        )
+
+    async def async_step_info(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Static site data for the hub."""
+        if user_input is not None:
+            self._options[CONF_INFO] = _clean_info(user_input)
+            if self._options.get(CONF_SENSORS):
+                return await self.async_step_intervals()
+            return self.async_create_entry(data=self._options)
+        return self.async_show_form(
+            step_id="info",
+            data_schema=_info_schema(self.config_entry.options.get(CONF_INFO, {})),
         )
 
     async def async_step_intervals(

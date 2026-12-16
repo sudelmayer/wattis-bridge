@@ -69,6 +69,16 @@
       "names": {
         "title": "Measurement names",
         "description": "Name each sensor uses in the topic (lowercase letters, digits, _). For the WattIs hub e.g. hausverbrauch_w, zaehler_bezug_kwh, info_flaeche_m2, info_personen."
+      },
+      "info": {
+        "title": "Site master data",
+        "description": "Fixed values for the hub. Empty fields are not sent. They are published as info_flaeche_m2, info_personen, info_pv_kwp and info_speicher_kwh with every repeat.",
+        "data": {
+          "flaeche_m2": "Floor area",
+          "personen": "Residents or workplaces",
+          "pv_kwp": "PV capacity",
+          "speicher_kwh": "Storage capacity"
+        }
       }
     },
     "error": {
@@ -111,6 +121,16 @@
       "names": {
         "title": "Measurement names",
         "description": "Name each sensor uses in the topic (lowercase letters, digits, _). For the WattIs hub e.g. hausverbrauch_w, zaehler_bezug_kwh, info_flaeche_m2, info_personen."
+      },
+      "info": {
+        "title": "Site master data",
+        "description": "Fixed values for the hub. Empty fields are not sent. They are published as info_flaeche_m2, info_personen, info_pv_kwp and info_speicher_kwh with every repeat.",
+        "data": {
+          "flaeche_m2": "Floor area",
+          "personen": "Residents or workplaces",
+          "pv_kwp": "PV capacity",
+          "speicher_kwh": "Storage capacity"
+        }
       }
     },
     "error": {

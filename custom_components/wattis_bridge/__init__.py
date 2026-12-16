@@ -29,6 +29,7 @@ from .const import (
     CONF_CONTROLS,
     CONF_FORMAT,
     CONF_HEARTBEAT,
+    CONF_INFO,
     CONF_HOST,
     CONF_INTERVALS,
     CONF_MIN_INTERVAL,
@@ -47,6 +48,7 @@ from .const import (
     DEFAULT_CLIMATE_MAX,
     DEFAULT_CLIMATE_MIN,
     DEFAULT_HEARTBEAT,
+    INFO_FIELDS,
     DEFAULT_MIN_INTERVAL,
     DEFAULT_PORT,
     DEFAULT_PREFIX,
@@ -133,6 +135,14 @@ class WattisBridge:
         )
         self.heartbeat = float(conf.get(CONF_HEARTBEAT, DEFAULT_HEARTBEAT))
         self._sensor_alias = {eid: alias for alias, eid in self.sensors.items()}
+        # Static site data (hub only); a sensor with the same name wins
+        self.info: dict[str, tuple[float, str]] = {}
+        if self.hub:
+            for key, value in (conf.get(CONF_INFO) or {}).items():
+                if key in INFO_FIELDS and value is not None:
+                    name, unit = INFO_FIELDS[key]
+                    if name not in self.sensors:
+                        self.info[name] = (float(value), unit)
         self._control_alias = {eid: alias for alias, eid in self.controls.items()}
 
         self.ttl = float(conf.get(CONF_TTL, DEFAULT_TTL))
@@ -174,7 +184,7 @@ class WattisBridge:
             self._unsub_state = async_track_state_change_event(
                 self.hass, tracked, self._handle_state_event
             )
-        if self.hub and self.heartbeat > 0 and self._sensor_alias:
+        if self.hub and self.heartbeat > 0 and (self._sensor_alias or self.info):
             self._unsub_heartbeat = async_track_time_interval(
                 self.hass, self._handle_heartbeat, timedelta(seconds=self.heartbeat)
             )
@@ -203,12 +213,15 @@ class WattisBridge:
         """Resend all sensor values so quiet sensors stay visible at the hub."""
         for entity_id in self._sensor_alias:
             self.hass.async_create_task(self._publish_sensor(entity_id))
+        if self.info:
+            self.hass.async_create_task(self._publish_info())
 
     async def _publish_all(self) -> None:
         """Status, descriptions and current values (start and every reconnect)."""
         if self.hub:
             for entity_id in self._sensor_alias:
                 await self._publish_sensor(entity_id)
+            await self._publish_info()
             return
         await self._publish(
             f"{self.base}/status", {"online": True, "ts": int(time.time())}, True
@@ -265,6 +278,16 @@ class WattisBridge:
             "state_class": attrs.get("state_class"),
         }
         await self._publish(f"{self.base}/meta/{alias}", payload, True)
+
+    async def _publish_info(self) -> None:
+        """Static site data from the setup, sent like a measurement."""
+        ts = iso_utc(time.time())
+        for name, (value, unit) in self.info.items():
+            await self._publish(
+                f"{self.base}/{name}",
+                {"ts": ts, "value": value, "unit": unit},
+                retain=False,
+            )
 
     async def _publish_sensor(self, entity_id: str) -> None:
         state = self.hass.states.get(entity_id)
