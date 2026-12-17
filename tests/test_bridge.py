@@ -404,7 +404,8 @@ async def test_config_flow_remote_errors_keep_form(hass: HomeAssistant) -> None:
     )
     remote = {"host": "x", "port": 1883, "tls": False, "username": "", "password": ""}
     for error in (
-        "cannot_connect", "invalid_auth", "bad_gateway", "access_denied", "handshake_failed"
+        "cannot_connect", "invalid_auth", "bad_gateway", "access_denied", "handshake_failed",
+        "client_failed",
     ):
         with patch(f"{PKG}.config_flow.async_test_connection", return_value=error):
             bad = await hass.config_entries.flow.async_configure(

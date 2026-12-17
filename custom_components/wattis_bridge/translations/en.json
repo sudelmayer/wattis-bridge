@@ -96,6 +96,7 @@
       "bad_gateway": "Cloudflare lets the request through, but the tunnel cannot reach the broker (HTTP 502/503/504). Check the tunnel route and the WebSocket listener of the broker. Details in the Home Assistant log.",
       "access_denied": "Cloudflare Access refused the request (HTTP 401/403 or redirect to login). Check client ID and secret of the service token and the Access policy.",
       "handshake_failed": "The WebSocket handshake failed (unexpected HTTP answer). Check the WebSocket path. Details in the Home Assistant log.",
+      "client_failed": "Broker and login are fine, but the MQTT client of the integration does not get through. Details in the Home Assistant log.",
       "invalid_name": "Only lowercase letters, digits and _ (max. 64 characters).",
       "duplicate_name": "Each name may only be used once."
     },

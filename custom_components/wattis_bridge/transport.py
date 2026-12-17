@@ -11,6 +11,7 @@ import os
 import socket
 import ssl
 import threading
+import time
 from typing import Any
 
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
@@ -291,11 +292,14 @@ async def async_probe_websocket(
     headers: dict[str, str] | None = None,
     timeout: float = CONNECT_TIMEOUT,
     ssl_context: ssl.SSLContext | None = None,
+    mqtt_login: tuple[str | None, str | None] | None = None,
 ) -> tuple[str | None, str]:
     """Send the WebSocket upgrade request and read the status.
 
-    Returns (error key or None, detail text for the log). Connection
-    problems before any HTTP answer give "cannot_connect".
+    With mqtt_login, an MQTT CONNECT goes over the upgraded connection and
+    the CONNACK is checked too (without paho). Returns (error key or None,
+    detail text for the log). Connection problems before any HTTP answer
+    give "cannot_connect".
     """
     if tls and ssl_context is None:
         ssl_context = await asyncio.get_running_loop().run_in_executor(
@@ -349,16 +353,49 @@ async def async_probe_websocket(
             phase = "waiting for HTTP response"
             writer.write(request)
             await writer.drain()
-            head = await reader.readuntil(b"\r\n\r\n")
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+            except asyncio.IncompleteReadError as err:
+                if not err.partial:
+                    raise
+                head = err.partial
             steps.append(f"answer after {_elapsed()}")
+        error, detail = _parse_upgrade(head)
+        steps.append(detail)
+        if error is not None or mqtt_login is None:
+            return error, "; ".join(steps)
+
+        phase = "MQTT CONNECT"
+        async with asyncio.timeout(timeout):
+            writer.write(_ws_frame(_mqtt_connect_packet(*mqtt_login)))
+            await writer.drain()
+            opcode, data = await _ws_read_frame(reader)
+        if opcode == 0x8:
+            code = int.from_bytes(data[:2], "big") if len(data) >= 2 else None
+            return "cannot_connect", _join(
+                steps, f"broker closed WebSocket after CONNECT (code {code})"
+            )
+        if len(data) < 4 or data[0] != 0x20:
+            return "cannot_connect", _join(
+                steps, f"no CONNACK after {_elapsed()}: {data[:8].hex()}"
+            )
+        rc = data[3]
+        text = f"CONNACK {rc} ({CONNACK_CODES.get(rc, 'unknown')}) after {_elapsed()}"
+        if rc == 0:
+            return None, _join(steps, text)
+        if rc in (4, 5):
+            return "invalid_auth", _join(steps, text)
+        return "cannot_connect", _join(steps, text)
     except asyncio.LimitOverrunError:
         return "handshake_failed", "response header too long"
-    except asyncio.IncompleteReadError as err:
-        if not err.partial:
+    except asyncio.IncompleteReadError:
+        if phase == "MQTT CONNECT":
             return "cannot_connect", _join(
-                steps, "connection closed without HTTP response"
+                steps, "broker closed connection without CONNACK"
             )
-        head = err.partial
+        return "cannot_connect", _join(
+            steps, "connection closed without HTTP response"
+        )
     except TimeoutError:
         return "cannot_connect", _join(
             steps, f"timeout after {timeout}s during {phase}"
@@ -366,7 +403,9 @@ async def async_probe_websocket(
     except ssl.SSLError as err:
         return "cannot_connect", _join(steps, f"TLS error: {err}")
     except OSError as err:
-        return "cannot_connect", _join(steps, f"connection failed during {phase}: {err}")
+        return "cannot_connect", _join(
+            steps, f"connection failed during {phase}: {err}"
+        )
     finally:
         if writer is not None:
             writer.close()
@@ -375,12 +414,14 @@ async def async_probe_websocket(
             except (OSError, ssl.SSLError):
                 pass
 
+
+def _parse_upgrade(head: bytes) -> tuple[str | None, str]:
+    """Error key and log text for the HTTP answer to the upgrade."""
     text = head[:MAX_RESPONSE_HEAD].decode("latin-1", errors="replace")
     status_line, _, rest = text.partition("\r\n")
     parts = status_line.split(" ", 2)
     if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
         return "handshake_failed", f"not an HTTP response: {status_line[:80]!r}"
-    status = int(parts[1])
     shown = []
     for line in rest.split("\r\n"):
         name, sep, value = line.partition(":")
@@ -389,7 +430,68 @@ async def async_probe_websocket(
     detail = status_line.strip()
     if shown:
         detail += " (" + ", ".join(shown) + ")"
-    return classify_upgrade_status(status), _join(steps, detail)
+    return classify_upgrade_status(int(parts[1])), detail
+
+
+CONNACK_CODES = {
+    0: "accepted",
+    1: "protocol version refused",
+    2: "client id refused",
+    3: "server unavailable",
+    4: "bad username or password",
+    5: "not authorized",
+}
+
+
+def _mqtt_str(text: str) -> bytes:
+    data = text.encode()
+    return len(data).to_bytes(2, "big") + data
+
+
+def _mqtt_connect_packet(username: str | None, password: str | None) -> bytes:
+    """MQTT 3.1.1 CONNECT, clean session, keepalive 30."""
+    flags = 0x02
+    payload = _mqtt_str(f"wattis-test-{os.urandom(4).hex()}")
+    if username:
+        flags |= 0x80
+        payload += _mqtt_str(username)
+        if password:
+            flags |= 0x40
+            payload += _mqtt_str(password)
+    body = _mqtt_str("MQTT") + bytes([4, flags]) + (30).to_bytes(2, "big") + payload
+    length = len(body)
+    remaining = b""
+    while True:
+        byte, length = length % 128, length // 128
+        remaining += bytes([byte | (0x80 if length else 0)])
+        if not length:
+            break
+    return b"\x10" + remaining + body
+
+
+def _ws_frame(data: bytes) -> bytes:
+    """Masked binary WebSocket frame (client to server)."""
+    mask = os.urandom(4)
+    if len(data) < 126:
+        head = bytes([0x82, 0x80 | len(data)])
+    else:
+        head = bytes([0x82, 0x80 | 126]) + len(data).to_bytes(2, "big")
+    return head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+
+
+async def _ws_read_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
+    """Read one WebSocket frame; returns (opcode, payload)."""
+    first, second = await reader.readexactly(2)
+    length = second & 0x7F
+    if length == 126:
+        length = int.from_bytes(await reader.readexactly(2), "big")
+    elif length == 127:
+        length = int.from_bytes(await reader.readexactly(8), "big")
+    mask = await reader.readexactly(4) if second & 0x80 else None
+    data = await reader.readexactly(length)
+    if mask:
+        data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    return first & 0x0F, data
 
 
 def _join(steps: list[str], last: str) -> str:
@@ -410,16 +512,18 @@ async def async_test_connection(
 ) -> str | None:
     """Try to connect once; return None on success or an error key.
 
-    With WebSocket the HTTP upgrade is checked first, so a gateway error
-    of the tunnel or a refused Cloudflare token gets its own error key.
+    With WebSocket the HTTP upgrade and an MQTT login are checked first
+    without paho, so a gateway error of the tunnel, a refused Cloudflare
+    token or a refused login gets its own error key. Then paho, which the
+    bridge uses later, has to get through as well ("client_failed").
     """
     if websockets:
         error, detail = await async_probe_websocket(
-            host, port, tls, ws_path, headers
+            host, port, tls, ws_path, headers, mqtt_login=(username, password)
         )
         if error is not None:
             _LOGGER.warning(
-                "WebSocket upgrade to %s:%s%s failed (%s): %s",
+                "Connection check to %s:%s%s failed (%s): %s",
                 host,
                 port,
                 ws_path or "/",
@@ -427,7 +531,7 @@ async def async_test_connection(
                 detail,
             )
             return error
-        _LOGGER.info("WebSocket upgrade to %s:%s ok: %s", host, port, detail)
+        _LOGGER.info("Connection check to %s:%s ok: %s", host, port, detail)
     error = await _async_test_mqtt(
         hass, host, port, tls, username, password, websockets, ws_path, headers
     )
@@ -435,6 +539,9 @@ async def async_test_connection(
         _LOGGER.warning(
             "MQTT connection test to %s:%s failed: %s", host, port, error
         )
+        if websockets:
+            # broker and login are fine (checked above): it is the client
+            return "client_failed"
     return error
 
 
@@ -478,7 +585,16 @@ async def _async_test_mqtt(
                 result["error"] = None
             done.set()
 
+        def on_log(_c: Any, _u: Any, _level: int, buf: str) -> None:
+            _LOGGER.info("paho test %.2fs: %s", time.monotonic() - started, buf)
+
+        def on_connect_fail(_c: Any, _u: Any) -> None:
+            _LOGGER.info("paho test %.2fs: connect failed", time.monotonic() - started)
+
         client.on_connect = on_connect
+        client.on_log = on_log
+        client.on_connect_fail = on_connect_fail
+        started = time.monotonic()
         try:
             client.connect_async(host, port, keepalive=10)
             client.loop_start()

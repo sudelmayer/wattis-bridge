@@ -96,6 +96,7 @@
       "bad_gateway": "Cloudflare lässt durch, aber der Tunnel erreicht den Broker nicht (HTTP 502/503/504). Tunnel-Route und WebSocket-Listener des Brokers prüfen. Details im Home-Assistant-Log.",
       "access_denied": "Cloudflare Access hat abgelehnt (HTTP 401/403 oder Weiterleitung zum Login). Client ID und Secret des Service-Tokens und die Access-Richtlinie prüfen.",
       "handshake_failed": "Der WebSocket-Aufbau ist fehlgeschlagen (unerwartete HTTP-Antwort). WebSocket-Pfad prüfen. Details im Home-Assistant-Log.",
+      "client_failed": "Broker und Login sind in Ordnung, aber der MQTT-Client der Integration kommt nicht durch. Details im Home-Assistant-Log.",
       "invalid_name": "Nur Kleinbuchstaben, Ziffern und _ (max. 64 Zeichen).",
       "duplicate_name": "Jeder Name darf nur einmal vorkommen."
     },

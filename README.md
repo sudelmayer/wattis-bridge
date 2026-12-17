@@ -51,7 +51,8 @@ Der Broker bietet zusätzlich einen WebSocket-Listener an, und die Tunnel-Route 
   - *Tunnel erreicht den Broker nicht* (HTTP 502/503/504): Cloudflare lässt durch, aber `cloudflared` kommt nicht an den WebSocket-Listener (Route, Containername, Docker-Netz, `listener 9001`/`protocol websockets`).
   - *Cloudflare Access hat abgelehnt* (HTTP 401/403 oder Weiterleitung zum Login): Service-Token oder Access-Richtlinie.
   - *WebSocket-Aufbau fehlgeschlagen* (andere Antwort, z. B. 400/404): meist falscher WebSocket-Pfad.
-  - Erst nach erfolgreichem Upgrade (HTTP 101) folgt der MQTT-Login. *Benutzer oder Passwort abgelehnt* betrifft dann den Login am Broker.
+  - Nach erfolgreichem Upgrade (HTTP 101) schickt der Test selbst ein MQTT-CONNECT und wertet die Antwort aus (ab 0.3.4). *Benutzer oder Passwort abgelehnt* betrifft dann den Login am Broker.
+  - *MQTT-Client kommt nicht durch*: Broker und Login sind in Ordnung, nur der MQTT-Client der Integration (paho) scheitert. Was paho dabei tut, steht mit Zeitangaben im HA-Log.
 - Statuszeile und einige Antwort-Header (`Server`, `CF-RAY`, `Location`) stehen als Warnung im HA-Log (`custom_components.wattis_bridge.transport`). Der Token wird nicht geloggt.
 - Ohne HA lässt sich der Upgrade so prüfen (101 = Broker erreicht; danach hängt curl bis zum Timeout, das ist normal):
 

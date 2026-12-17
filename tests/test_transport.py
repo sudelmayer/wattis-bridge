@@ -48,9 +48,13 @@ def _allow_local_sockets(socket_enabled):
 class FakeServer:
     """Answers each request with a fixed byte string and records the request."""
 
-    def __init__(self, answer: bytes) -> None:
+    def __init__(self, answer: bytes, mqtt_reply: bytes | None = None) -> None:
         self.answer = answer
+        # after the upgrade: read one WebSocket frame, then send this
+        # (b"" closes the connection, None does not read MQTT at all)
+        self.mqtt_reply = mqtt_reply
         self.requests: list[bytes] = []
+        self.mqtt: list[bytes] = []
         self.port = 0
         self._server: asyncio.Server | None = None
 
@@ -65,6 +69,10 @@ class FakeServer:
             self.requests.append(await reader.readuntil(b"\r\n\r\n"))
             writer.write(self.answer)
             await writer.drain()
+            if self.mqtt_reply is not None:
+                self.mqtt.append(await read_client_frame(reader))
+                writer.write(self.mqtt_reply)
+                await writer.drain()
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
         finally:
@@ -76,12 +84,28 @@ class FakeServer:
             await self._server.wait_closed()
 
 
+async def read_client_frame(reader: asyncio.StreamReader) -> bytes:
+    """Unmask one client WebSocket frame."""
+    first, second = await reader.readexactly(2)
+    assert first == 0x82 and second & 0x80
+    length = second & 0x7F
+    if length == 126:
+        length = int.from_bytes(await reader.readexactly(2), "big")
+    mask = await reader.readexactly(4)
+    data = await reader.readexactly(length)
+    return bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+
+
+def connack(rc: int) -> bytes:
+    return bytes([0x82, 4, 0x20, 2, 0, rc])
+
+
 @pytest.fixture
 async def server() -> AsyncIterator[Callable[[bytes], asyncio.Future]]:
     servers: list[FakeServer] = []
 
-    async def _make(answer: bytes) -> FakeServer:
-        srv = FakeServer(answer)
+    async def _make(answer: bytes, mqtt_reply: bytes | None = None) -> FakeServer:
+        srv = FakeServer(answer, mqtt_reply)
         await srv.start()
         servers.append(srv)
         return srv
@@ -207,20 +231,88 @@ async def test_connection_test_stops_at_failed_upgrade(
     assert "s3cret" not in caplog.text
 
 
-@pytest.mark.parametrize("mqtt_result", [None, "invalid_auth", "cannot_connect"])
-async def test_connection_test_goes_on_to_mqtt_after_101(
-    hass: HomeAssistant, server, mqtt_result: str | None
+@pytest.mark.parametrize(
+    ("paho_result", "expected"),
+    [(None, None), ("invalid_auth", "client_failed"), ("cannot_connect", "client_failed")],
+)
+async def test_connection_test_login_ok_then_paho(
+    hass: HomeAssistant, server, paho_result: str | None, expected: str | None
 ) -> None:
-    srv = await server(RESPONSES[101])
-    mqtt = AsyncMock(return_value=mqtt_result)
+    srv = await server(RESPONSES[101], connack(0))
+    mqtt = AsyncMock(return_value=paho_result)
     with patch(f"{PKG}._async_test_mqtt", mqtt):
         error = await async_test_connection(
             hass, "127.0.0.1", srv.port, False, "jan", "pw",
             websockets=True, ws_path="/", headers=CF,
         )
-    assert error == mqtt_result
+    assert error == expected
     mqtt.assert_awaited_once()
     assert len(srv.requests) == 1
+    assert len(srv.mqtt) == 1
+
+
+@pytest.mark.parametrize(("rc", "expected"), [(4, "invalid_auth"), (5, "invalid_auth"), (3, "cannot_connect")])
+async def test_connection_test_refused_login_skips_paho(
+    hass: HomeAssistant, server, caplog, rc: int, expected: str
+) -> None:
+    srv = await server(RESPONSES[101], connack(rc))
+    mqtt = AsyncMock(return_value=None)
+    with patch(f"{PKG}._async_test_mqtt", mqtt):
+        error = await async_test_connection(
+            hass, "127.0.0.1", srv.port, False, "jan", "pw",
+            websockets=True, ws_path="/", headers=CF,
+        )
+    assert error == expected
+    mqtt.assert_not_called()
+    assert f"CONNACK {rc}" in caplog.text
+    assert "pw" not in caplog.text
+
+
+async def test_probe_broker_closes_after_connect(server) -> None:
+    srv = await server(RESPONSES[101], b"")
+    error, detail = await async_probe_websocket(
+        "127.0.0.1", srv.port, False, mqtt_login=("jan", "pw")
+    )
+    assert error == "cannot_connect"
+    assert "broker closed connection without CONNACK" in detail
+
+
+async def test_probe_no_connack_names_mqtt_phase(server) -> None:
+    srv = await server(RESPONSES[101], b"\x82\x00")  # empty frame, then silence
+    error, detail = await async_probe_websocket(
+        "127.0.0.1", srv.port, False, mqtt_login=("jan", "pw")
+    )
+    assert error == "cannot_connect"
+    assert "no CONNACK" in detail
+
+
+async def test_probe_sends_valid_mqtt_connect(server) -> None:
+    srv = await server(RESPONSES[101], connack(0))
+    error, detail = await async_probe_websocket(
+        "127.0.0.1", srv.port, False, mqtt_login=("jan", "pw")
+    )
+    assert error is None
+    assert "CONNACK 0 (accepted)" in detail
+    packet = srv.mqtt[0]
+    assert packet[0] == 0x10
+    assert packet[1] == len(packet) - 2
+    body = packet[2:]
+    assert body[:6] == b"\x00\x04MQTT" and body[6] == 4
+    assert body[7] == 0x80 | 0x40 | 0x02
+    assert body[8:10] == (30).to_bytes(2, "big")
+    cid_len = int.from_bytes(body[10:12], "big")
+    rest = body[12 + cid_len:]
+    assert body[12:12 + cid_len].startswith(b"wattis-test-")
+    assert rest == b"\x00\x03jan\x00\x02pw"
+
+
+async def test_probe_connect_without_login(server) -> None:
+    srv = await server(RESPONSES[101], connack(0))
+    error, _detail = await async_probe_websocket(
+        "127.0.0.1", srv.port, False, mqtt_login=(None, None)
+    )
+    assert error is None
+    assert srv.mqtt[0][2 + 7] == 0x02
 
 
 async def test_connection_test_tcp_skips_upgrade(hass: HomeAssistant) -> None:
@@ -244,7 +336,7 @@ def test_error_keys_are_translated() -> None:
     for lang in ("de", "en"):
         data = json.loads((base / f"{lang}.json").read_text(encoding="utf-8"))
         errors = data["config"]["error"]
-        for key in ("bad_gateway", "access_denied", "handshake_failed"):
+        for key in ("bad_gateway", "access_denied", "handshake_failed", "client_failed"):
             assert key in errors, (lang, key)
             assert "<" not in errors[key] and ">" not in errors[key]
 
