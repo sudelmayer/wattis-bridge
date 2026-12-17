@@ -85,6 +85,28 @@
           "pv_kwp": "PV-Leistung",
           "speicher_kwh": "Speichergröße"
         }
+      },
+      "measurements": {
+        "title": "Messwerte für die Zentrale",
+        "description": "Passende Sensoren sind schon eingetragen. Prüfe die Vorschläge, entferne falsche und klicke auf Weiter. Mehrere Sensoren in einem Feld werden addiert. Einheiten werden umgerechnet (Wh, kWh, MWh bzw. W, kW). Sensoren ohne Einheit gelten als kWh bzw. W. {detail}",
+        "data": {
+          "zaehler_bezug_kwh": "Stromzähler Bezug (Pflicht)",
+          "zaehler_einspeisung_kwh": "Stromzähler Einspeisung",
+          "netz_leistung_w": "Netzleistung",
+          "hausverbrauch_w": "Hausverbrauch",
+          "pv_leistung_w": "PV-Leistung",
+          "pv_ertrag_kwh": "PV-Ertrag",
+          "wechselrichter_ertrag_kwh": "Wechselrichter-Ertrag"
+        },
+        "data_description": {
+          "zaehler_bezug_kwh": "Zählerstand Netzbezug in kWh (OBIS 1.8.0), z. B. vom Lesekopf. Alle 5 Minuten.",
+          "zaehler_einspeisung_kwh": "Zählerstand Einspeisung in kWh (OBIS 2.8.0). Alle 5 Minuten.",
+          "netz_leistung_w": "Aktuelle Leistung am Zähler in W, positiv bei Bezug, negativ bei Einspeisung (OBIS 16.7.0). Alle 10 Sekunden.",
+          "hausverbrauch_w": "Wird berechnet: Netzleistung plus Wirkleistung des Wechselrichters. Trage beide Sensoren ein. Alle 10 Sekunden.",
+          "pv_leistung_w": "Aktuelle DC-Leistung der Module in W. Mehrere Eingänge werden addiert. Alle 10 Sekunden.",
+          "pv_ertrag_kwh": "DC-Gesamtenergie der Module. Mehrere Eingänge werden addiert. Alle 5 Minuten.",
+          "wechselrichter_ertrag_kwh": "AC-Gesamtenergie des Wechselrichters, inklusive Akku. Alle 5 Minuten."
+        }
       }
     },
     "error": {
@@ -98,7 +120,9 @@
       "handshake_failed": "Der WebSocket-Aufbau ist fehlgeschlagen (unerwartete HTTP-Antwort). WebSocket-Pfad prüfen. Details im Home-Assistant-Log.",
       "client_failed": "Broker und Login sind in Ordnung, aber der MQTT-Client der Integration kommt nicht durch. Details im Home-Assistant-Log.",
       "invalid_name": "Nur Kleinbuchstaben, Ziffern und _ (max. 64 Zeichen).",
-      "duplicate_name": "Jeder Name darf nur einmal vorkommen."
+      "duplicate_name": "Jeder Name darf nur einmal vorkommen.",
+      "measurement_required": "Der Messwert {detail} ist Pflicht. Bitte einen Sensor auswählen.",
+      "wrong_unit": "Die Einheit passt nicht: {detail}."
     },
     "abort": {
       "already_configured": "Dieser Standort ist bereits eingerichtet.",
@@ -141,12 +165,40 @@
           "pv_kwp": "PV-Leistung",
           "speicher_kwh": "Speichergröße"
         }
+      },
+      "measurements": {
+        "title": "Messwerte für die Zentrale",
+        "description": "Messwerte für die Zentrale. Mehrere Sensoren in einem Feld werden addiert, Einheiten umgerechnet. Felder, die noch nie gesetzt waren, sind mit Vorschlägen gefüllt. {detail}",
+        "data": {
+          "zaehler_bezug_kwh": "Stromzähler Bezug (Pflicht)",
+          "zaehler_einspeisung_kwh": "Stromzähler Einspeisung",
+          "netz_leistung_w": "Netzleistung",
+          "hausverbrauch_w": "Hausverbrauch",
+          "pv_leistung_w": "PV-Leistung",
+          "pv_ertrag_kwh": "PV-Ertrag",
+          "wechselrichter_ertrag_kwh": "Wechselrichter-Ertrag",
+          "sensors": "Weitere Sensoren",
+          "heartbeat": "Wiederholung"
+        },
+        "data_description": {
+          "zaehler_bezug_kwh": "Zählerstand Netzbezug in kWh (OBIS 1.8.0), z. B. vom Lesekopf. Alle 5 Minuten.",
+          "zaehler_einspeisung_kwh": "Zählerstand Einspeisung in kWh (OBIS 2.8.0). Alle 5 Minuten.",
+          "netz_leistung_w": "Aktuelle Leistung am Zähler in W, positiv bei Bezug, negativ bei Einspeisung (OBIS 16.7.0). Alle 10 Sekunden.",
+          "hausverbrauch_w": "Wird berechnet: Netzleistung plus Wirkleistung des Wechselrichters. Trage beide Sensoren ein. Alle 10 Sekunden.",
+          "pv_leistung_w": "Aktuelle DC-Leistung der Module in W. Mehrere Eingänge werden addiert. Alle 10 Sekunden.",
+          "pv_ertrag_kwh": "DC-Gesamtenergie der Module. Mehrere Eingänge werden addiert. Alle 5 Minuten.",
+          "wechselrichter_ertrag_kwh": "AC-Gesamtenergie des Wechselrichters, inklusive Akku. Alle 5 Minuten.",
+          "sensors": "Optional. Werden unverändert unter eigenem Namen gesendet.",
+          "heartbeat": "Alle Werte werden in diesem Abstand erneut gesendet. 0 schaltet das ab."
+        }
       }
     },
     "error": {
       "climate_range": "Das Minimum muss kleiner als das Maximum sein.",
       "invalid_name": "Nur Kleinbuchstaben, Ziffern und _ (max. 64 Zeichen).",
-      "duplicate_name": "Jeder Name darf nur einmal vorkommen."
+      "duplicate_name": "Jeder Name darf nur einmal vorkommen.",
+      "measurement_required": "Der Messwert {detail} ist Pflicht. Bitte einen Sensor auswählen.",
+      "wrong_unit": "Die Einheit passt nicht: {detail}."
     }
   },
   "selector": {

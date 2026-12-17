@@ -9,7 +9,8 @@ import voluptuous as vol
 
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.core import callback
-from homeassistant.helpers import selector
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.helpers import device_registry as dr, entity_registry as er, selector
 
 from .const import (
     CONF_CLIMATE_MAX,
@@ -54,6 +55,14 @@ from .const import (
     SENSOR_DOMAINS,
 )
 from .const import INFO_FIELDS
+from .hub import (
+    CONF_MAPPING,
+    MEASUREMENTS,
+    EntityInfo,
+    migrate_options,
+    suggest,
+    unit_factor,
+)
 from .logic import NAME_RE, PREFIX_RE, SITE_ID_RE, cloudflare_headers, slugify
 from .transport import async_test_connection
 
@@ -162,6 +171,92 @@ def _names_error(names: Mapping[str, str]) -> str | None:
     return None
 
 
+MAPPING_DOMAINS = ["sensor", "input_number", "number"]
+
+
+def collect_entities(hass: Any) -> list[EntityInfo]:
+    """Numeric sensors with what the suggestion logic looks at."""
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+    result = []
+    for state in hass.states.async_all(MAPPING_DOMAINS):
+        try:
+            value: float | None = float(state.state)
+        except ValueError:
+            value = None
+        if state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+            value = 0.0  # e.g. an inverter at night: still a candidate
+        entry = ent_reg.async_get(state.entity_id)
+        device = dev_reg.async_get(entry.device_id) if entry and entry.device_id else None
+        device_text = " ".join(
+            str(part)
+            for part in (
+                device and (device.name_by_user or device.name),
+                device and device.manufacturer,
+                device and device.model,
+            )
+            if part
+        )
+        result.append(
+            EntityInfo(
+                entity_id=state.entity_id,
+                name=str(state.attributes.get("friendly_name") or ""),
+                unit=state.attributes.get("unit_of_measurement"),
+                device_class=state.attributes.get("device_class"),
+                state_class=state.attributes.get("state_class"),
+                value=value,
+                platform=entry.platform if entry else "",
+                device=device_text,
+                device_id=entry.device_id if entry else None,
+            )
+        )
+    return result
+
+
+def _mapping_schema(current: Mapping[str, list[str]]) -> dict[Any, Any]:
+    """One entity field per hub measurement, prefilled with current or suggested."""
+    schema: dict[Any, Any] = {}
+    for m in MEASUREMENTS:
+        value = list(current.get(m.name) or [])
+        schema[
+            vol.Optional(
+                m.name, description={"suggested_value": value} if value else None
+            )
+        ] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain=MAPPING_DOMAINS, multiple=True)
+        )
+    return schema
+
+
+def _clean_mapping(user_input: Mapping[str, Any]) -> dict[str, list[str]]:
+    """All measurements, an empty list where nothing was chosen (no new suggestion)."""
+    return {m.name: list(user_input.get(m.name) or []) for m in MEASUREMENTS}
+
+
+def _mapping_error(hass: Any, mapping: Mapping[str, list[str]]) -> tuple[str | None, str]:
+    """(error key, entity) for a missing required value or a unit that does not fit."""
+    for m in MEASUREMENTS:
+        if m.required and not mapping.get(m.name):
+            return "measurement_required", m.name
+        for eid in mapping.get(m.name, []):
+            state = hass.states.get(eid)
+            unit = state.attributes.get("unit_of_measurement") if state else None
+            if unit_factor(m.kind, unit) is None:
+                return "wrong_unit", f"{eid} ({unit}) -> {m.name} ({m.unit})"
+    return None, ""
+
+
+def _with_suggestions(hass: Any, current: Mapping[str, list[str]]) -> dict[str, list[str]]:
+    """Fill measurements never decided on (key missing) with suggestions."""
+    result = {k: list(v) for k, v in current.items()}
+    missing = [m.name for m in MEASUREMENTS if m.name not in result]
+    if missing:
+        proposals = suggest(collect_entities(hass))
+        for name in missing:
+            result[name] = proposals.get(name, [])
+    return result
+
+
 def _normalize(options: Mapping[str, Any]) -> dict[str, Any]:
     result = dict(options)
     for key in (CONF_TTL, CONF_MIN_INTERVAL, CONF_HEARTBEAT):
@@ -255,7 +350,7 @@ async def _test_remote(hass: Any, conf: Mapping[str, Any]) -> str | None:
 class WattisBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
     """Setup: site, connection to the central broker, entity selection."""
 
-    VERSION = 1
+    VERSION = 2
 
     def __init__(self) -> None:
         self._data: dict[str, Any] = {}
@@ -289,7 +384,7 @@ class WattisBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
                 }
                 if user_input[CONF_CONNECTION] == CONNECTION_REMOTE:
                     return await self.async_step_remote()
-                return await self.async_step_entities()
+                return await self._after_connection()
 
         defaults = user_input or {}
         schema = vol.Schema(
@@ -331,12 +426,46 @@ class WattisBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
             error = await _test_remote(self.hass, conf)
             if error is None:
                 self._data.update(conf)
-                return await self.async_step_entities()
+                return await self._after_connection()
             errors["base"] = error
         return self.async_show_form(
             step_id="remote",
             data_schema=_remote_schema(user_input or {}),
             errors=errors,
+        )
+
+    async def _after_connection(self) -> ConfigFlowResult:
+        if self._data[CONF_FORMAT] == FORMAT_HUB:
+            return await self.async_step_measurements()
+        return await self.async_step_entities()
+
+    async def async_step_measurements(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Hub format: one field per measurement, prefilled with suggestions."""
+        errors: dict[str, str] = {}
+        placeholders = {"detail": ""}
+        if user_input is not None:
+            mapping = _clean_mapping(user_input)
+            error, detail = _mapping_error(self.hass, mapping)
+            if error is None:
+                self._options = {
+                    CONF_MAPPING: mapping,
+                    CONF_SENSORS: [],
+                    CONF_NAMES: {},
+                    CONF_HEARTBEAT: DEFAULT_HEARTBEAT,
+                }
+                return await self.async_step_info()
+            errors["base"] = error
+            placeholders["detail"] = detail
+            current = mapping
+        else:
+            current = _with_suggestions(self.hass, {})
+        return self.async_show_form(
+            step_id="measurements",
+            data_schema=vol.Schema(_mapping_schema(current)),
+            errors=errors,
+            description_placeholders=placeholders,
         )
 
     async def async_step_entities(
@@ -439,6 +568,8 @@ class WattisBridgeOptionsFlow(OptionsFlow):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
+        if self._hub:
+            return await self.async_step_measurements()
         errors: dict[str, str] = {}
         if user_input is not None:
             if _climate_error(user_input):
@@ -460,6 +591,53 @@ class WattisBridgeOptionsFlow(OptionsFlow):
             errors=errors,
         )
 
+    async def async_step_measurements(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Hub format: measurements, extra sensors and heartbeat."""
+        stored = migrate_options(self.config_entry.options)
+        errors: dict[str, str] = {}
+        placeholders = {"detail": ""}
+        if user_input is not None:
+            mapping = _clean_mapping(user_input)
+            error, detail = _mapping_error(self.hass, mapping)
+            if error is None:
+                self._options = {
+                    **stored,
+                    CONF_MAPPING: mapping,
+                    CONF_SENSORS: list(user_input.get(CONF_SENSORS) or []),
+                    CONF_HEARTBEAT: int(user_input[CONF_HEARTBEAT]),
+                }
+                if self._options[CONF_SENSORS]:
+                    return await self.async_step_names()
+                self._options[CONF_NAMES] = {}
+                self._options[CONF_INTERVALS] = {}
+                return await self.async_step_info()
+            errors["base"] = error
+            placeholders["detail"] = detail
+            current = mapping
+            defaults: Mapping[str, Any] = user_input
+        else:
+            current = _with_suggestions(self.hass, stored.get(CONF_MAPPING) or {})
+            defaults = stored
+        schema = _mapping_schema(current)
+        schema[
+            vol.Optional(CONF_SENSORS, default=list(defaults.get(CONF_SENSORS) or []))
+        ] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain=SENSOR_DOMAINS, multiple=True)
+        )
+        schema[
+            vol.Required(
+                CONF_HEARTBEAT, default=defaults.get(CONF_HEARTBEAT, DEFAULT_HEARTBEAT)
+            )
+        ] = _number(0, 86400, 1, "s")
+        return self.async_show_form(
+            step_id="measurements",
+            data_schema=vol.Schema(schema),
+            errors=errors,
+            description_placeholders=placeholders,
+        )
+
     async def async_step_names(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -467,6 +645,9 @@ class WattisBridgeOptionsFlow(OptionsFlow):
         errors: dict[str, str] = {}
         if user_input is not None:
             error = _names_error(user_input)
+            taken = {k for k, v in (self._options.get(CONF_MAPPING) or {}).items() if v}
+            if error is None and taken & {v.strip() for v in user_input.values()}:
+                error = "duplicate_name"
             if error is None:
                 self._options[CONF_NAMES] = {
                     eid: user_input[eid].strip() for eid in sensors
@@ -488,8 +669,6 @@ class WattisBridgeOptionsFlow(OptionsFlow):
         """Static site data for the hub."""
         if user_input is not None:
             self._options[CONF_INFO] = _clean_info(user_input)
-            if self._options.get(CONF_SENSORS):
-                return await self.async_step_intervals()
             return self.async_create_entry(data=self._options)
         return self.async_show_form(
             step_id="info",

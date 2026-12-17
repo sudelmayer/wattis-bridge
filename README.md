@@ -1,3 +1,5 @@
+<p align="center"><img src="custom_components/wattis_bridge/brand/logo@2x.png" alt="WattIs Bridge" width="256"></p>
+
 # WattIs Bridge
 
 Home-Assistant-Integration für die WattIs-Standorte. Sie macht zwei Dinge, mehr nicht:
@@ -13,13 +15,40 @@ Was nicht ausgewählt ist, ist von außen weder sichtbar noch steuerbar. Der Sta
 
 **Von Hand:** Ordner `custom_components/wattis_bridge` nach `/config/custom_components/` kopieren und HA neu starten.
 
+Icon und Logo liegen in `custom_components/wattis_bridge/brand/` und werden ab Home Assistant 2026.3 in der Integrationsliste angezeigt (nach dem Neustart, eventuell Browser-Cache leeren). Das Original in voller Auflösung liegt in `docs/brand/`.
+
 Voraussetzung nur beim Modus *über lokales MQTT*: Die MQTT-Integration ist eingerichtet (z. B. Mosquitto-Add-on). Im Modus *direkt zur Zentrale* wird sie nicht gebraucht.
 
 ## Einrichtung
 
 Einstellungen → Geräte & Dienste → Integration hinzufügen → *WattIs Bridge*.
 
-Die Einrichtung hat drei Schritte: Standort und Verbindungsart, bei *direkt* die Zentrale (mit Verbindungstest), dann die Entitäten.
+Die Einrichtung hat diese Schritte: Standort und Verbindungsart, bei *direkt* die Zentrale (mit Verbindungstest), dann die Messwerte (Hub-Format) bzw. die Entitäten (Format *Voll*), zuletzt im Hub-Format die Stammdaten.
+
+### Messwerte (Hub-Format, ab 0.4.0)
+
+Die Integration kennt die Messwerte des WattIs-Hubs und schlägt passende Sensoren selbst vor. Man prüft die Vorschläge, entfernt falsche und klickt auf Weiter. Namen müssen nicht mehr eingetippt werden.
+
+| Messwert | Einheit | Takt | Typischer Vorschlag |
+|---|---|---|---|
+| `zaehler_bezug_kwh` (Pflicht) | kWh | 5 min | Zählerstand 1.8.0, z. B. Lesekopf (Tasmota) |
+| `zaehler_einspeisung_kwh` | kWh | 5 min | Zählerstand 2.8.0 |
+| `netz_leistung_w` | W | 10 s | Leistung am Zähler, + Bezug / − Einspeisung |
+| `hausverbrauch_w` | W | 10 s | **berechnet:** Netzleistung + Wirkleistung des Wechselrichters |
+| `pv_leistung_w` | W | 10 s | DC-Leistung aller Eingänge (summiert) |
+| `pv_ertrag_kwh` | kWh | 5 min | DC-Gesamtenergie aller Eingänge (summiert) |
+| `wechselrichter_ertrag_kwh` | kWh | 5 min | AC-Gesamtenergie des Wechselrichters |
+
+- **Mehrere Sensoren in einem Feld werden addiert.** So braucht es keine Template-Sensoren, weder für zwei PV-Eingänge noch für den Hausverbrauch.
+- **Einheiten werden umgerechnet:** Wh, kWh, MWh nach kWh, W, kW nach W. Sensoren ohne Einheit (z. B. Tasmota-SML) gelten als kWh bzw. W. Passt eine Einheit gar nicht (z. B. °C), meldet das Formular einen Fehler.
+- **Ausfälle:** Bei Leistungen zählt ein nicht verfügbarer Sensor als 0 (Wechselrichter nachts aus). Ein Zählerstand wird nur gesendet, wenn alle Quellen verfügbar sind, damit er nie zurückspringt.
+- Die Vorschläge entstehen aus Geräteklasse, Einheit, Zählertyp, Hersteller (Hoymiles, OpenDTU, Fronius, SMA, Tasmota, Shelly 3EM u. a.) und Namen. Zwischenstecker, Prognosen, Tages- und Jahreswerte werden ausgelassen.
+- Unter *Konfigurieren* werden nur Messwerte neu vorgeschlagen, die noch nie gesetzt waren. Was man einmal geleert hat, bleibt leer.
+- *Weitere Sensoren* (nur unter Konfigurieren) gehen wie bisher unverändert unter eigenem Namen raus.
+
+Bestehende Einrichtungen aus 0.3.x werden beim Update automatisch übernommen: Sensoren, deren Name ein Hub-Messwert ist, wandern in die neue Zuordnung, alle anderen bleiben weitere Sensoren.
+
+### Felder
 
 | Feld | Bedeutung |
 |---|---|
@@ -30,12 +59,13 @@ Die Einrichtung hat drei Schritte: Standort und Verbindungsart, bei *direkt* die
 | Standort-ID | z. B. `jan`, `rathaus`, `schule` (Kleinbuchstaben, Ziffern, `-`, `_`) |
 | Topic-Präfix | Standard `wattis` |
 | Topic-Format | *Hub* (Standard) oder *Voll*, siehe unten |
-| Sensoren | `sensor.*`, `binary_sensor.*`, `input_number.*` und `number.*`, die veröffentlicht werden |
-| Namen der Messwerte | Eigener Schritt: Name jedes Sensors im Topic (Kleinbuchstaben, Ziffern, `_`), z. B. `hausverbrauch_w` |
+| Messwerte | Nur Hub-Format, siehe oben |
+| Sensoren | Nur Format *Voll* (im Hub-Format: *Weitere Sensoren*). `sensor.*`, `binary_sensor.*`, `input_number.*` und `number.*`, die veröffentlicht werden |
+| Namen der Messwerte | Eigener Schritt: Name jedes Sensors im Topic (Kleinbuchstaben, Ziffern, `_`) |
 | Wiederholung aller Werte | Nur Hub-Format. Standard 300 s, sendet alle Werte regelmäßig neu. 0 = aus |
 | Schaltbare Entitäten | `light.*`, `switch.*`, `climate.*`, die die Zentrale steuern darf |
 | Befehle gültig für | Standard 60 s, ältere Befehle werden verworfen |
-| Mindestabstand | Standard 10 s pro Sensor, danach wird der letzte Wert gesendet. Unter *Konfigurieren* zusätzlich pro Sensor einstellbar (leer = Standard, 0 = jede Änderung sofort) |
+| Mindestabstand | Nur Format *Voll* und weitere Sensoren. Standard 10 s pro Sensor, danach wird der letzte Wert gesendet. Unter *Konfigurieren* zusätzlich pro Sensor einstellbar (leer = Standard, 0 = jede Änderung sofort) |
 | Solltemperatur min/max | Grenzen für `climate` (Standard 15 bis 24 °C) |
 
 Die Auswahl und die Intervalle lassen sich später unter *Konfigurieren* ändern. Adresse oder Login der Zentrale ändert man über *Neu konfigurieren* im Menü der Integration.
@@ -77,7 +107,7 @@ Der Broker bietet zusätzlich einen WebSocket-Listener an, und die Tunnel-Route 
 |---|---|
 | `<präfix>/<id>/<name>` | `{"ts": "2026-12-16T11:30:00Z", "value": 1234.5, "unit": "W"}` (QoS 1, kein Retain) |
 
-`ts` ist die UTC-Zeit der letzten Änderung. Nicht numerische Werte werden übersprungen. Quiet gewordene Sensoren erscheinen durch die Wiederholung alle 300 s (einstellbar) weiter im Hub.
+`ts` ist die UTC-Zeit der letzten Änderung (bei Summen die jüngste Quelle). `unit` ist immer die Einheit des Hubs (W bzw. kWh). Nicht numerische Werte werden übersprungen. Quiet gewordene Sensoren erscheinen durch die Wiederholung alle 300 s (einstellbar) weiter im Hub.
 
 **Voll** ist das Format unten mit Status, Beschreibungen, Rückmeldungen und Steuerung. Es ist nur sinnvoll, wenn der Broker die Zusatz-Topics verträgt.
 

@@ -664,55 +664,104 @@ async def test_names_apply_in_full_format(hass: HomeAssistant) -> None:
         await bridge.async_stop()
 
 
-async def test_config_flow_hub_skips_control_fields_and_asks_names(
-    hass: HomeAssistant,
-) -> None:
+def _set_home(hass: HomeAssistant) -> None:
+    """Grid meter via optical reader (no units) and a two-input inverter."""
+    hass.states.async_set(
+        "sensor.strom_verbrauch_gesamt", "29473.8",
+        {"unit_of_measurement": "kWh", "device_class": "energy",
+         "state_class": "total_increasing", "friendly_name": "Strom:EON"},
+    )
+    hass.states.async_set(
+        "sensor.tasmota_strom_current", "-127", {"state_class": "measurement"}
+    )
+    for name, value, unit, dc in (
+        ("ac_leistung", "333.4", "W", "power"),
+        ("port_1_dc_leistung", "154.3", "W", "power"),
+        ("port_2_dc_leistung", "200.4", "W", "power"),
+        ("port_1_dc_gesamtenergie", "430901", "Wh", "energy"),
+        ("port_2_dc_gesamtenergie", "407823", "Wh", "energy"),
+    ):
+        hass.states.async_set(
+            f"sensor.hoymiles_wechselrichter_{name}", value,
+            {"unit_of_measurement": unit, "device_class": dc,
+             "state_class": "measurement" if dc == "power" else "total_increasing"},
+        )
+    hass.states.async_set(
+        "sensor.hoymiles_wechselrichter_pv_gesamtenergie", "754.4",
+        {"unit_of_measurement": "kWh", "device_class": "energy", "state_class": "total"},
+    )
+
+
+def _suggested(result) -> dict:
+    out = {}
+    for key in result["data_schema"].schema:
+        desc = key.description or {}
+        if "suggested_value" in desc:
+            out[str(key)] = desc["suggested_value"]
+    return out
+
+
+async def test_config_flow_hub_suggests_measurements(hass: HomeAssistant) -> None:
+    _set_home(hass)
     result = await _start_flow(hass)
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"],
         {"site_id": "jan", "prefix": "wattis", "connection": "local"},  # hub is default
     )
-    assert result["step_id"] == "entities"
-    fields = {str(k) for k in result["data_schema"].schema}
-    assert "controls" not in fields
-    assert "climate_min" not in fields
-    assert {"sensors", "min_interval", "heartbeat"} <= fields
-
-    result = await hass.config_entries.flow.async_configure(
-        result["flow_id"],
-        {"sensors": ["sensor.a", "sensor.b"], "min_interval": 10, "heartbeat": 300},
-    )
-    assert result["step_id"] == "names"
-    bad = await hass.config_entries.flow.async_configure(
-        result["flow_id"], {"sensor.a": "Haus Verbrauch!", "sensor.b": "b"}
-    )
-    assert bad["errors"] == {"base": "invalid_name"}
-    bad = await hass.config_entries.flow.async_configure(
-        result["flow_id"], {"sensor.a": "x", "sensor.b": "x"}
-    )
-    assert bad["errors"] == {"base": "duplicate_name"}
-
-    info = await hass.config_entries.flow.async_configure(
-        result["flow_id"], {"sensor.a": "hausverbrauch_w", "sensor.b": "zaehler_bezug_kwh"}
-    )
-    assert info["step_id"] == "info"
-    assert {str(k) for k in info["data_schema"].schema} == {
-        "flaeche_m2", "personen", "pv_kwp", "speicher_kwh"
+    assert result["step_id"] == "measurements"
+    inv = "sensor.hoymiles_wechselrichter_"
+    assert _suggested(result) == {
+        "zaehler_bezug_kwh": ["sensor.strom_verbrauch_gesamt"],
+        "netz_leistung_w": ["sensor.tasmota_strom_current"],
+        "hausverbrauch_w": ["sensor.tasmota_strom_current", f"{inv}ac_leistung"],
+        "pv_leistung_w": [f"{inv}port_1_dc_leistung", f"{inv}port_2_dc_leistung"],
+        "pv_ertrag_kwh": [f"{inv}port_1_dc_gesamtenergie", f"{inv}port_2_dc_gesamtenergie"],
+        "wechselrichter_ertrag_kwh": [f"{inv}pv_gesamtenergie"],
     }
+    fields = {str(k) for k in result["data_schema"].schema}
+    assert "controls" not in fields and "min_interval" not in fields
+
+    # accept everything but the PV yield
+    accepted = {k: v for k, v in _suggested(result).items() if k != "pv_ertrag_kwh"}
+    info = await hass.config_entries.flow.async_configure(result["flow_id"], accepted)
+    assert info["step_id"] == "info"
     with patch(f"{PKG}.async_setup_entry", return_value=True):
         done = await hass.config_entries.flow.async_configure(
             info["flow_id"], {"flaeche_m2": 420, "personen": 4}
         )
         await hass.async_block_till_done()
     assert done["type"] is FlowResultType.CREATE_ENTRY
-    assert done["options"]["info"] == {"flaeche_m2": 420.0, "personen": 4.0}
     assert done["data"]["topic_format"] == "hub"
-    assert done["data"]["prefix"] == "wattis"
-    assert done["options"]["names"] == {
-        "sensor.a": "hausverbrauch_w",
-        "sensor.b": "zaehler_bezug_kwh",
-    }
+    assert done["options"]["mapping"]["pv_ertrag_kwh"] == []  # declined, stays declined
+    assert done["options"]["mapping"]["zaehler_einspeisung_kwh"] == []
+    assert done["options"]["mapping"]["netz_leistung_w"] == ["sensor.tasmota_strom_current"]
+    assert done["options"]["info"] == {"flaeche_m2": 420.0, "personen": 4.0}
     assert done["options"]["heartbeat"] == 300
+    entry = hass.config_entries.async_entries(DOMAIN)[0]
+    assert entry.version == 2
+
+
+async def test_config_flow_hub_requires_meter_and_fitting_units(hass: HomeAssistant) -> None:
+    _set_home(hass)
+    hass.states.async_set("sensor.temp", "4", {"unit_of_measurement": "°C"})
+    result = await _start_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"site_id": "jan", "prefix": "wattis", "connection": "local"}
+    )
+    bad = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"netz_leistung_w": ["sensor.tasmota_strom_current"]}
+    )
+    assert bad["errors"] == {"base": "measurement_required"}
+    assert bad["description_placeholders"]["detail"] == "zaehler_bezug_kwh"
+    bad = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {"zaehler_bezug_kwh": ["sensor.strom_verbrauch_gesamt"], "netz_leistung_w": ["sensor.temp"]},
+    )
+    assert bad["errors"] == {"base": "wrong_unit"}
+    assert "sensor.temp" in bad["description_placeholders"]["detail"]
+    # a value that is not shown again after an error stays as the user left it
+    assert _suggested(bad)["netz_leistung_w"] == ["sensor.temp"]
+    assert "pv_ertrag_kwh" not in _suggested(bad)
 
 
 async def test_hub_info_published_with_start_and_heartbeat(hass: HomeAssistant) -> None:
@@ -764,28 +813,174 @@ async def test_full_format_never_sends_info(hass: HomeAssistant) -> None:
         await bridge.async_stop()
 
 
-async def test_options_flow_hub_info_step(hass: HomeAssistant) -> None:
-    hass.states.async_set("sensor.power_total", "7")
+async def test_options_flow_hub_suggests_only_new_measurements(hass: HomeAssistant) -> None:
+    _set_home(hass)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        version=2,
+        data={"site_id": "jan", "prefix": "wattis", "topic_format": "hub"},
+        options={
+            "mapping": {"zaehler_bezug_kwh": ["sensor.strom_verbrauch_gesamt"], "pv_ertrag_kwh": []},
+            "heartbeat": 300,
+            "info": {"flaeche_m2": 100.0},
+        },
+    )
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["step_id"] == "measurements"
+    got = _suggested(result)
+    assert got["zaehler_bezug_kwh"] == ["sensor.strom_verbrauch_gesamt"]
+    assert "pv_ertrag_kwh" not in got  # declined before: no suggestion again
+    assert got["netz_leistung_w"] == ["sensor.tasmota_strom_current"]  # new
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {**got, "sensors": ["sensor.temp_aussen"], "heartbeat": 120},
+    )
+    assert result["step_id"] == "names"
+    clash = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"sensor.temp_aussen": "netz_leistung_w"}
+    )
+    assert clash["errors"] == {"base": "duplicate_name"}
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"sensor.temp_aussen": "temperatur_aussen"}
+    )
+    assert result["step_id"] == "info"
+    with patch(f"{PKG}.async_setup_entry", return_value=True):
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"flaeche_m2": 120, "personen": 5}
+        )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    data = result["data"]
+    assert data["info"] == {"flaeche_m2": 120.0, "personen": 5.0}
+    assert data["heartbeat"] == 120
+    assert data["names"] == {"sensor.temp_aussen": "temperatur_aussen"}
+    assert data["mapping"]["netz_leistung_w"] == ["sensor.tasmota_strom_current"]
+    assert data["mapping"]["pv_ertrag_kwh"] == []
+
+
+async def test_options_flow_migrates_old_hub_names(hass: HomeAssistant) -> None:
+    hass.states.async_set("sensor.power_total", "7", {"unit_of_measurement": "W"})
     entry = make_hub_entry(info={"flaeche_m2": 100.0})
     entry.add_to_hass(hass)
     result = await hass.config_entries.options.async_init(entry.entry_id)
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"],
-        {"sensors": ["sensor.power_total"], "min_interval": 10, "heartbeat": 300},
+    got = _suggested(result)
+    assert got["hausverbrauch_w"] == ["sensor.power_total"]
+
+
+# --- hub format: mapped measurements ----------------------------------------
+
+
+def make_mapped_entry(mapping, **options):
+    return MockConfigEntry(
+        domain=DOMAIN,
+        version=2,
+        data={"site_id": "jan", "prefix": "wattis", "topic_format": "hub"},
+        options={"mapping": mapping, "heartbeat": 0, **options},
     )
-    assert result["step_id"] == "names"
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"sensor.power_total": "hausverbrauch_w"}
-    )
-    assert result["step_id"] == "info"
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"flaeche_m2": 120, "personen": 5}
-    )
-    assert result["step_id"] == "intervals"
-    with patch(f"{PKG}.async_setup_entry", return_value=True):
-        result = await hass.config_entries.options.async_configure(result["flow_id"], {})
-    assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert result["data"]["info"] == {"flaeche_m2": 120.0, "personen": 5.0}
+
+
+HOME_MAPPING = {
+    "zaehler_bezug_kwh": ["sensor.strom_verbrauch_gesamt"],
+    "netz_leistung_w": ["sensor.tasmota_strom_current"],
+    "hausverbrauch_w": [
+        "sensor.tasmota_strom_current", "sensor.hoymiles_wechselrichter_ac_leistung"
+    ],
+    "pv_ertrag_kwh": [
+        "sensor.hoymiles_wechselrichter_port_1_dc_gesamtenergie",
+        "sensor.hoymiles_wechselrichter_port_2_dc_gesamtenergie",
+    ],
+    "pv_leistung_w": [],
+}
+
+
+async def test_mapped_measurements_summed_and_converted(hass: HomeAssistant) -> None:
+    _set_home(hass)
+    bridge, tr = await start_bridge(hass, make_mapped_entry(HOME_MAPPING))
+    try:
+        sent = {t: p for t, p, _ in published(tr)}
+        assert set(sent) == {
+            f"{HUB_BASE}/zaehler_bezug_kwh",
+            f"{HUB_BASE}/netz_leistung_w",
+            f"{HUB_BASE}/hausverbrauch_w",
+            f"{HUB_BASE}/pv_ertrag_kwh",
+        }
+        assert sent[f"{HUB_BASE}/netz_leistung_w"] == {
+            "ts": sent[f"{HUB_BASE}/netz_leistung_w"]["ts"], "value": -127.0, "unit": "W"
+        }
+        assert sent[f"{HUB_BASE}/hausverbrauch_w"]["value"] == 206.4
+        assert sent[f"{HUB_BASE}/pv_ertrag_kwh"] == {
+            "ts": sent[f"{HUB_BASE}/pv_ertrag_kwh"]["ts"], "value": 838.724, "unit": "kWh"
+        }
+        assert sent[f"{HUB_BASE}/zaehler_bezug_kwh"]["unit"] == "kWh"
+        assert all(not r for _, _, r in published(tr))
+    finally:
+        await bridge.async_stop()
+
+
+async def test_inverter_offline_house_consumption_is_grid_power(hass: HomeAssistant) -> None:
+    _set_home(hass)
+    hass.states.async_set("sensor.hoymiles_wechselrichter_ac_leistung", "unavailable")
+    hass.states.async_set("sensor.hoymiles_wechselrichter_port_2_dc_gesamtenergie", "unavailable")
+    bridge, tr = await start_bridge(hass, make_mapped_entry(HOME_MAPPING))
+    try:
+        sent = {t: p for t, p, _ in published(tr)}
+        assert sent[f"{HUB_BASE}/hausverbrauch_w"]["value"] == -127.0
+        assert f"{HUB_BASE}/pv_ertrag_kwh" not in sent  # a counter is never sent half
+    finally:
+        await bridge.async_stop()
+
+
+async def test_one_source_change_updates_every_measurement_using_it(hass: HomeAssistant) -> None:
+    _set_home(hass)
+    bridge, tr = await start_bridge(hass, make_mapped_entry(HOME_MAPPING))
+    try:
+        tr.sent.clear()
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=11))
+        await hass.async_block_till_done()
+        with patch(f"{PKG}.time.monotonic", return_value=time.monotonic() + 11):
+            hass.states.async_set("sensor.tasmota_strom_current", "500")
+            await hass.async_block_till_done()
+        sent = {t: p["value"] for t, p, _ in published(tr)}
+        assert sent == {f"{HUB_BASE}/netz_leistung_w": 500.0, f"{HUB_BASE}/hausverbrauch_w": 833.4}
+    finally:
+        await bridge.async_stop()
+
+
+async def test_cadence_power_10s_energy_5min(hass: HomeAssistant) -> None:
+    _set_home(hass)
+    bridge, tr = await start_bridge(hass, make_mapped_entry(HOME_MAPPING))
+    try:
+        assert bridge.items["netz_leistung_w"].interval == 10
+        assert bridge.items["zaehler_bezug_kwh"].interval == 300
+        tr.sent.clear()
+        hass.states.async_set("sensor.strom_verbrauch_gesamt", "29474.0", {"unit_of_measurement": "kWh"})
+        await hass.async_block_till_done()
+        assert tr.sent == []  # just sent at start
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=301))
+        await hass.async_block_till_done()
+        sent = {t: p["value"] for t, p, _ in published(tr)}
+        assert sent == {f"{HUB_BASE}/zaehler_bezug_kwh": 29474.0}
+    finally:
+        await bridge.async_stop()
+
+
+async def test_migrate_entry_v1_to_v2(hass: HomeAssistant) -> None:
+    from custom_components.wattis_bridge import async_migrate_entry
+
+    entry = make_hub_entry()
+    entry.add_to_hass(hass)
+    assert entry.version == 1
+    assert await async_migrate_entry(hass, entry)
+    assert entry.version == 2
+    assert entry.options["mapping"] == {"hausverbrauch_w": ["sensor.power_total"]}
+    assert entry.options["sensors"] == ["input_number.flaeche"]
+    assert entry.options["names"] == {"input_number.flaeche": "info_flaeche_m2"}
+
+    full = make_entry()
+    full.add_to_hass(hass)
+    assert await async_migrate_entry(hass, full)
+    assert full.version == 2
+    assert "mapping" not in full.options  # full format untouched
 
 
 # --- secrets in the remote form ----------------------------------------------

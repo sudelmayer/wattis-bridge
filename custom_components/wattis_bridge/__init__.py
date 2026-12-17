@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import timedelta
 from functools import partial
 import json
@@ -58,6 +59,7 @@ from .const import (
     FORMAT_HUB,
     PROTOCOL_WS,
 )
+from .hub import BY_NAME, CONF_MAPPING, combine, migrate_options
 from .logic import (
     CommandError,
     build_alias_map,
@@ -73,6 +75,15 @@ _LOGGER = logging.getLogger(__name__)
 type WattisConfigEntry = ConfigEntry[WattisBridge]
 
 _UNUSABLE = (STATE_UNKNOWN, STATE_UNAVAILABLE)
+
+
+@dataclass(frozen=True)
+class HubItem:
+    """One topic in hub format: a measurement from one or more sources."""
+
+    sources: tuple[str, ...]
+    kind: str | None  # power / energy: summed and converted; None: sent as is
+    interval: float
 
 
 def _build_transport(hass: HomeAssistant, entry: ConfigEntry) -> Transport:
@@ -92,6 +103,17 @@ def _build_transport(hass: HomeAssistant, entry: ConfigEntry) -> Transport:
             headers=cloudflare_headers(data.get(CONF_CF_ID), data.get(CONF_CF_SECRET)),
         )
     return LocalTransport(hass)
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """1 -> 2: hub sensors named like a hub measurement move into the mapping."""
+    if entry.version == 1:
+        options = dict(entry.options)
+        if entry.data.get(CONF_FORMAT, FORMAT_FULL) == FORMAT_HUB:
+            options = migrate_options(options)
+        hass.config_entries.async_update_entry(entry, options=options, version=2)
+        _LOGGER.info("Migrated WattIs Bridge entry %s to version 2", entry.title)
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: WattisConfigEntry) -> bool:
@@ -129,20 +151,14 @@ class WattisBridge:
 
         # Hub format: measurements only, flat topics, no control channel
         self.hub = conf.get(CONF_FORMAT, FORMAT_FULL) == FORMAT_HUB
+        if self.hub:
+            conf = migrate_options(conf)  # also reads entries not yet migrated
         self.sensors = build_alias_map(conf.get(CONF_SENSORS, []), conf.get(CONF_NAMES))
         self.controls = (
             {} if self.hub else build_alias_map(conf.get(CONF_CONTROLS, []))
         )
         self.heartbeat = float(conf.get(CONF_HEARTBEAT, DEFAULT_HEARTBEAT))
         self._sensor_alias = {eid: alias for alias, eid in self.sensors.items()}
-        # Static site data (hub only); a sensor with the same name wins
-        self.info: dict[str, tuple[float, str]] = {}
-        if self.hub:
-            for key, value in (conf.get(CONF_INFO) or {}).items():
-                if key in INFO_FIELDS and value is not None:
-                    name, unit = INFO_FIELDS[key]
-                    if name not in self.sensors:
-                        self.info[name] = (float(value), unit)
         self._control_alias = {eid: alias for alias, eid in self.controls.items()}
 
         self.ttl = float(conf.get(CONF_TTL, DEFAULT_TTL))
@@ -152,6 +168,34 @@ class WattisBridge:
             for eid, value in (conf.get(CONF_INTERVALS) or {}).items()
             if eid in self._sensor_alias
         }
+
+        # Hub format: topic name -> sources; mapped measurements are summed,
+        # converted to the hub unit and sent at the hub's cadence
+        self.items: dict[str, HubItem] = {}
+        self.info: dict[str, tuple[float, str]] = {}
+        if self.hub:
+            for name, sources in (conf.get(CONF_MAPPING) or {}).items():
+                if name in BY_NAME and sources:
+                    measurement = BY_NAME[name]
+                    self.items[name] = HubItem(
+                        tuple(dict.fromkeys(sources)),
+                        measurement.kind,
+                        float(measurement.interval),
+                    )
+            for alias, eid in self.sensors.items():
+                if alias not in self.items:
+                    self.items[alias] = HubItem((eid,), None, self.interval_for(eid))
+            # Static site data; a sensor with the same name wins
+            for key, value in (conf.get(CONF_INFO) or {}).items():
+                if key in INFO_FIELDS and value is not None:
+                    name, unit = INFO_FIELDS[key]
+                    if name not in self.items:
+                        self.info[name] = (float(value), unit)
+            self._sensor_alias = {}
+        self._items_of: dict[str, list[str]] = {}
+        for name, item in self.items.items():
+            for eid in item.sources:
+                self._items_of.setdefault(eid, []).append(name)
         self.climate_min = float(conf.get(CONF_CLIMATE_MIN, DEFAULT_CLIMATE_MIN))
         self.climate_max = float(conf.get(CONF_CLIMATE_MAX, DEFAULT_CLIMATE_MAX))
 
@@ -179,12 +223,12 @@ class WattisBridge:
             self._unsub_cmd = await self.transport.async_subscribe(
                 f"{self.base}/cmd/+", self._handle_command, 1
             )
-        tracked = [*self._sensor_alias, *self._control_alias]
+        tracked = [*self._sensor_alias, *self._items_of, *self._control_alias]
         if tracked:
             self._unsub_state = async_track_state_change_event(
                 self.hass, tracked, self._handle_state_event
             )
-        if self.hub and self.heartbeat > 0 and (self._sensor_alias or self.info):
+        if self.hub and self.heartbeat > 0 and (self.items or self.info):
             self._unsub_heartbeat = async_track_time_interval(
                 self.hass, self._handle_heartbeat, timedelta(seconds=self.heartbeat)
             )
@@ -211,16 +255,16 @@ class WattisBridge:
     @callback
     def _handle_heartbeat(self, _now: Any) -> None:
         """Resend all sensor values so quiet sensors stay visible at the hub."""
-        for entity_id in self._sensor_alias:
-            self.hass.async_create_task(self._publish_sensor(entity_id))
+        for name in self.items:
+            self.hass.async_create_task(self._publish_item(name))
         if self.info:
             self.hass.async_create_task(self._publish_info())
 
     async def _publish_all(self) -> None:
         """Status, descriptions and current values (start and every reconnect)."""
         if self.hub:
-            for entity_id in self._sensor_alias:
-                await self._publish_sensor(entity_id)
+            for name in self.items:
+                await self._publish_item(name)
             await self._publish_info()
             return
         await self._publish(
@@ -241,7 +285,10 @@ class WattisBridge:
     @callback
     def _handle_state_event(self, event: Event[EventStateChangedData]) -> None:
         entity_id = event.data["entity_id"]
-        if entity_id in self._sensor_alias:
+        if entity_id in self._items_of:
+            for name in self._items_of[entity_id]:
+                self._queue_item(name)
+        elif entity_id in self._sensor_alias:
             self._queue_sensor(entity_id)
         elif entity_id in self._control_alias:
             self.hass.async_create_task(self._publish_control_state(entity_id))
@@ -263,6 +310,66 @@ class WattisBridge:
     def _flush_sensor(self, entity_id: str, _now: Any) -> None:
         self._pending.pop(entity_id, None)
         self.hass.async_create_task(self._publish_sensor(entity_id))
+
+    @callback
+    def _queue_item(self, name: str) -> None:
+        """Hub format: publish now, or once the measurement's cadence allows."""
+        key = f"item:{name}"
+        wait = self.items[name].interval - (
+            time.monotonic() - self._last.get(key, -math.inf)
+        )
+        if wait <= 0:
+            self.hass.async_create_task(self._publish_item(name))
+        elif key not in self._pending:
+            self._pending[key] = async_call_later(
+                self.hass, wait, partial(self._flush_item, name)
+            )
+
+    @callback
+    def _flush_item(self, name: str, _now: Any) -> None:
+        self._pending.pop(f"item:{name}", None)
+        self.hass.async_create_task(self._publish_item(name))
+
+    def item_value(self, name: str) -> tuple[float, str, float] | None:
+        """(value, unit, timestamp) of a hub topic, or None if not sendable."""
+        item = self.items[name]
+        states = [self.hass.states.get(eid) for eid in item.sources]
+        readings: list[tuple[float | None, str | None]] = []
+        stamps: list[float] = []
+        for state in states:
+            value: float | None = None
+            if state is not None and state.state not in _UNUSABLE:
+                try:
+                    value = float(state.state)
+                except ValueError:
+                    value = None
+            if value is not None and not math.isfinite(value):
+                value = None
+            unit = state.attributes.get("unit_of_measurement") if state else None
+            readings.append((value, unit))
+            if value is not None and state is not None:
+                stamps.append(state.last_updated.timestamp())
+        if item.kind is None:
+            value, unit = readings[0]
+            if value is None:
+                return None
+            return value, unit or "", stamps[0]
+        total = combine(item.kind, readings)
+        if total is None:
+            return None
+        return total, BY_NAME[name].unit, max(stamps)
+
+    async def _publish_item(self, name: str) -> None:
+        result = self.item_value(name)
+        if result is None:
+            return
+        self._last[f"item:{name}"] = time.monotonic()
+        value, unit, ts = result
+        await self._publish(
+            f"{self.base}/{name}",
+            {"ts": iso_utc(ts), "value": value, "unit": unit},
+            retain=False,
+        )
 
     async def _publish_meta(self, entity_id: str, alias: str) -> None:
         """Retained description so a central instance can build entities."""
@@ -298,21 +405,9 @@ class WattisBridge:
         try:
             value = float(state.state)
         except ValueError:
-            if self.hub:  # the hub only takes numbers
-                return
+            pass
         alias = self._sensor_alias[entity_id]
         unit = state.attributes.get("unit_of_measurement")
-        if self.hub:
-            await self._publish(
-                f"{self.base}/{alias}",
-                {
-                    "ts": iso_utc(state.last_updated.timestamp()),
-                    "value": value,
-                    "unit": unit or "",
-                },
-                retain=False,
-            )
-            return
         await self._publish(
             f"{self.base}/energie/{alias}",
             {"value": value, "unit": unit, "ts": int(time.time())},

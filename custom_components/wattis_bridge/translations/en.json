@@ -85,6 +85,28 @@
           "pv_kwp": "PV capacity",
           "speicher_kwh": "Storage capacity"
         }
+      },
+      "measurements": {
+        "title": "Measurements for the hub",
+        "description": "Matching sensors are already filled in. Check the suggestions, remove wrong ones and click Submit. Several sensors in one field are added up. Units are converted (Wh, kWh, MWh or W, kW). Sensors without a unit are read as kWh or W. {detail}",
+        "data": {
+          "zaehler_bezug_kwh": "Grid meter import (required)",
+          "zaehler_einspeisung_kwh": "Grid meter export",
+          "netz_leistung_w": "Grid power",
+          "hausverbrauch_w": "House consumption",
+          "pv_leistung_w": "PV power",
+          "pv_ertrag_kwh": "PV yield",
+          "wechselrichter_ertrag_kwh": "Inverter yield"
+        },
+        "data_description": {
+          "zaehler_bezug_kwh": "Meter reading for grid import in kWh (OBIS 1.8.0), e.g. from an optical reader. Every 5 minutes.",
+          "zaehler_einspeisung_kwh": "Meter reading for grid export in kWh (OBIS 2.8.0). Every 5 minutes.",
+          "netz_leistung_w": "Current power at the meter in W, positive for import, negative for export (OBIS 16.7.0). Every 10 seconds.",
+          "hausverbrauch_w": "Calculated: grid power plus inverter active power. Select both sensors. Every 10 seconds.",
+          "pv_leistung_w": "Current DC power of the modules in W. Several inputs are added up. Every 10 seconds.",
+          "pv_ertrag_kwh": "Total DC energy of the modules. Several inputs are added up. Every 5 minutes.",
+          "wechselrichter_ertrag_kwh": "Total AC energy of the inverter, battery included. Every 5 minutes."
+        }
       }
     },
     "error": {
@@ -98,7 +120,9 @@
       "handshake_failed": "The WebSocket handshake failed (unexpected HTTP answer). Check the WebSocket path. Details in the Home Assistant log.",
       "client_failed": "Broker and login are fine, but the MQTT client of the integration does not get through. Details in the Home Assistant log.",
       "invalid_name": "Only lowercase letters, digits and _ (max. 64 characters).",
-      "duplicate_name": "Each name may only be used once."
+      "duplicate_name": "Each name may only be used once.",
+      "measurement_required": "The measurement {detail} is required. Please select a sensor.",
+      "wrong_unit": "The unit does not fit: {detail}."
     },
     "abort": {
       "already_configured": "This site is already configured.",
@@ -141,12 +165,40 @@
           "pv_kwp": "PV capacity",
           "speicher_kwh": "Storage capacity"
         }
+      },
+      "measurements": {
+        "title": "Measurements for the hub",
+        "description": "Measurements for the hub. Several sensors in one field are added up, units are converted. Fields that were never set are filled with suggestions. {detail}",
+        "data": {
+          "zaehler_bezug_kwh": "Grid meter import (required)",
+          "zaehler_einspeisung_kwh": "Grid meter export",
+          "netz_leistung_w": "Grid power",
+          "hausverbrauch_w": "House consumption",
+          "pv_leistung_w": "PV power",
+          "pv_ertrag_kwh": "PV yield",
+          "wechselrichter_ertrag_kwh": "Inverter yield",
+          "sensors": "Extra sensors",
+          "heartbeat": "Repeat"
+        },
+        "data_description": {
+          "zaehler_bezug_kwh": "Meter reading for grid import in kWh (OBIS 1.8.0), e.g. from an optical reader. Every 5 minutes.",
+          "zaehler_einspeisung_kwh": "Meter reading for grid export in kWh (OBIS 2.8.0). Every 5 minutes.",
+          "netz_leistung_w": "Current power at the meter in W, positive for import, negative for export (OBIS 16.7.0). Every 10 seconds.",
+          "hausverbrauch_w": "Calculated: grid power plus inverter active power. Select both sensors. Every 10 seconds.",
+          "pv_leistung_w": "Current DC power of the modules in W. Several inputs are added up. Every 10 seconds.",
+          "pv_ertrag_kwh": "Total DC energy of the modules. Several inputs are added up. Every 5 minutes.",
+          "wechselrichter_ertrag_kwh": "Total AC energy of the inverter, battery included. Every 5 minutes.",
+          "sensors": "Optional. Sent unchanged under their own name.",
+          "heartbeat": "All values are sent again at this interval. 0 turns it off."
+        }
       }
     },
     "error": {
       "climate_range": "The minimum must be lower than the maximum.",
       "invalid_name": "Only lowercase letters, digits and _ (max. 64 characters).",
-      "duplicate_name": "Each name may only be used once."
+      "duplicate_name": "Each name may only be used once.",
+      "measurement_required": "The measurement {detail} is required. Please select a sensor.",
+      "wrong_unit": "The unit does not fit: {detail}."
     }
   },
   "selector": {
