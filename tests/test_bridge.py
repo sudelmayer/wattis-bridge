@@ -487,7 +487,8 @@ async def test_remote_transport_websocket_sets_headers(hass: HomeAssistant) -> N
         headers=headers,
     )
     client = MagicMock()
-    with patch("paho.mqtt.client.Client", return_value=client) as ctor:
+    ctor = MagicMock(return_value=client)
+    with patch(f"{PKG}.transport._client_class", return_value=ctor):
         await tr.async_start()
     assert ctor.call_args.kwargs["transport"] == "websockets"
     client.ws_set_options.assert_called_once_with(path="/mqtt", headers=headers)
@@ -500,7 +501,8 @@ async def test_remote_transport_tcp_has_no_ws_options(hass: HomeAssistant) -> No
         hass, client_id="x", host="h", port=1883, tls=False, username=None, password=None
     )
     client = MagicMock()
-    with patch("paho.mqtt.client.Client", return_value=client) as ctor:
+    ctor = MagicMock(return_value=client)
+    with patch(f"{PKG}.transport._client_class", return_value=ctor):
         await tr.async_start()
     assert ctor.call_args.kwargs["transport"] == "tcp"
     client.ws_set_options.assert_not_called()

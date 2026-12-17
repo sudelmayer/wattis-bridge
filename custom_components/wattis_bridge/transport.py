@@ -143,7 +143,7 @@ class RemoteTransport(Transport):
     async def async_start(self) -> None:
         import paho.mqtt.client as paho  # noqa: PLC0415
 
-        client = paho.Client(
+        client = _client_class(paho)(
             paho.CallbackAPIVersion.VERSION2,
             client_id=self._client_id,
             clean_session=False,
@@ -249,6 +249,51 @@ class RemoteTransport(Transport):
             client.disconnect()
         finally:
             client.loop_stop()
+
+
+PAHO_CONNECT_TIMEOUT = 4.0
+
+
+def connect_prefer_ipv4(host: str, port: int, timeout: float) -> socket.socket:
+    """TCP connect trying IPv4 addresses first, then IPv6.
+
+    paho tries the addresses in resolver order with 5 s each; on a host
+    with a dead IPv6 route that costs 10 s per (re)connect.
+    """
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    infos.sort(key=lambda info: 0 if info[0] == socket.AF_INET else 1)
+    last_err: OSError | None = None
+    for family, socktype, proto, _canon, sockaddr in infos:
+        sock = socket.socket(family, socktype, proto)
+        try:
+            sock.settimeout(timeout)
+            sock.connect(sockaddr)
+        except OSError as err:
+            sock.close()
+            last_err = err
+            continue
+        return sock
+    raise last_err or OSError(f"no address for {host}")
+
+
+_CLIENT_CLASSES: dict[int, type] = {}
+
+
+def _client_class(paho: Any) -> type:
+    """paho.Client whose TCP connect prefers IPv4 (see connect_prefer_ipv4)."""
+    key = id(paho.Client)
+    if key not in _CLIENT_CLASSES:
+
+        class _Client(paho.Client):  # type: ignore[misc, name-defined]
+            def _create_socket_connection(self) -> socket.socket:
+                if self._get_proxy():
+                    return super()._create_socket_connection()
+                return connect_prefer_ipv4(
+                    self._host, self._port, PAHO_CONNECT_TIMEOUT
+                )
+
+        _CLIENT_CLASSES[key] = _Client
+    return _CLIENT_CLASSES[key]
 
 
 def _topic_matches(pattern: str, topic: str) -> bool:
@@ -563,8 +608,10 @@ async def _async_test_mqtt(
     done = threading.Event()
 
     def _run() -> None:
-        client = paho.Client(
+        client = _client_class(paho)(
             paho.CallbackAPIVersion.VERSION2,
+            # like the bridge later: never an empty client id
+            client_id=f"wattis-test-{os.urandom(4).hex()}",
             clean_session=True,
             transport="websockets" if websockets else "tcp",
         )
@@ -591,9 +638,15 @@ async def _async_test_mqtt(
         def on_connect_fail(_c: Any, _u: Any) -> None:
             _LOGGER.info("paho test %.2fs: connect failed", time.monotonic() - started)
 
+        def on_disconnect(_c: Any, _u: Any, _f: Any, rc: Any, _p: Any) -> None:
+            _LOGGER.info(
+                "paho test %.2fs: disconnected: %s", time.monotonic() - started, rc
+            )
+
         client.on_connect = on_connect
         client.on_log = on_log
         client.on_connect_fail = on_connect_fail
+        client.on_disconnect = on_disconnect
         started = time.monotonic()
         try:
             client.connect_async(host, port, keepalive=10)

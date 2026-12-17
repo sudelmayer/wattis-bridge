@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Callable
 import logging
+import socket
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -372,3 +373,73 @@ async def test_probe_names_hanging_connect_phase() -> None:
     assert error == "cannot_connect"
     assert "DNS 127.0.0.1" in detail
     assert "during TCP/TLS connect" in detail
+
+
+def test_connect_prefer_ipv4_tries_ipv4_first() -> None:
+    v6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2a06::3", 443, 0, 0))
+    v4 = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("188.114.97.3", 443))
+    tried: list[str] = []
+
+    class FakeSocket:
+        def __init__(self, family, *_args) -> None:
+            self.family = family
+
+        def settimeout(self, value) -> None:
+            assert value == 2.0
+
+        def connect(self, addr) -> None:
+            tried.append(addr[0])
+            if self.family == socket.AF_INET6:
+                raise TimeoutError("dead route")
+
+        def close(self) -> None:
+            pass
+
+    with patch(f"{PKG}.socket.getaddrinfo", return_value=[v6, v4]), patch(
+        f"{PKG}.socket.socket", FakeSocket
+    ):
+        sock = transport.connect_prefer_ipv4("h", 443, 2.0)
+    assert tried == ["188.114.97.3"]
+    assert sock.family == socket.AF_INET
+
+
+def test_connect_prefer_ipv4_falls_back_to_ipv6() -> None:
+    v6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2a06::3", 443, 0, 0))
+    v4 = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 443))
+    tried: list[str] = []
+
+    class FakeSocket:
+        def __init__(self, family, *_args) -> None:
+            self.family = family
+
+        def settimeout(self, _value) -> None:
+            pass
+
+        def connect(self, addr) -> None:
+            tried.append(addr[0])
+            if self.family == socket.AF_INET:
+                raise ConnectionRefusedError
+
+        def close(self) -> None:
+            pass
+
+    with patch(f"{PKG}.socket.getaddrinfo", return_value=[v4, v6]), patch(
+        f"{PKG}.socket.socket", FakeSocket
+    ):
+        sock = transport.connect_prefer_ipv4("h", 443, 2.0)
+    assert tried == ["10.0.0.1", "2a06::3"]
+    assert sock.family == socket.AF_INET6
+
+
+def test_client_class_overrides_socket_connection() -> None:
+    import paho.mqtt.client as paho
+
+    cls = transport._client_class(paho)
+    assert issubclass(cls, paho.Client)
+    assert cls._create_socket_connection is not paho.Client._create_socket_connection
+    assert transport._client_class(paho) is cls
+    client = cls(paho.CallbackAPIVersion.VERSION2, client_id="x")
+    client._host, client._port = "h", 1
+    with patch(f"{PKG}.connect_prefer_ipv4", return_value="sock") as conn:
+        assert client._create_socket_connection() == "sock"
+    conn.assert_called_once_with("h", 1, transport.PAHO_CONNECT_TIMEOUT)
