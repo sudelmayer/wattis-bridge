@@ -181,7 +181,8 @@ async def test_probe_timeout_is_cannot_connect() -> None:
     finally:
         srv.close()
     assert error == "cannot_connect"
-    assert "no HTTP response" in detail
+    assert "timeout after 0.3s during waiting for HTTP response" in detail
+    assert "connected to 127.0.0.1" in detail
 
 
 @pytest.mark.parametrize(
@@ -246,3 +247,36 @@ def test_error_keys_are_translated() -> None:
         for key in ("bad_gateway", "access_denied", "handshake_failed"):
             assert key in errors, (lang, key)
             assert "<" not in errors[key] and ">" not in errors[key]
+
+
+async def test_probe_detail_has_timeline(server) -> None:
+    srv = await server(RESPONSES[101])
+    error, detail = await async_probe_websocket("127.0.0.1", srv.port, False)
+    assert error is None
+    assert detail.startswith("DNS 127.0.0.1 after ")
+    assert "connected to 127.0.0.1 after " in detail
+    assert "answer after " in detail
+    assert detail.endswith("HTTP/1.1 101 Switching Protocols")
+
+
+async def test_probe_uses_happy_eyeballs(server) -> None:
+    srv = await server(RESPONSES[101])
+    real = asyncio.open_connection
+    with patch(f"{PKG}.asyncio.open_connection", side_effect=real) as spy:
+        await async_probe_websocket("127.0.0.1", srv.port, False)
+    kwargs = spy.call_args.kwargs
+    assert kwargs["happy_eyeballs_delay"] == transport.HAPPY_EYEBALLS_DELAY
+    assert kwargs["interleave"] == 1
+
+
+async def test_probe_names_hanging_connect_phase() -> None:
+    async def _hang(*_args, **_kwargs):
+        await asyncio.sleep(5)
+
+    with patch(f"{PKG}.asyncio.open_connection", side_effect=_hang):
+        error, detail = await async_probe_websocket(
+            "127.0.0.1", 9, False, timeout=0.2
+        )
+    assert error == "cannot_connect"
+    assert "DNS 127.0.0.1" in detail
+    assert "during TCP/TLS connect" in detail

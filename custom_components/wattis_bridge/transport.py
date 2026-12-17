@@ -8,6 +8,7 @@ import base64
 from collections.abc import Awaitable, Callable
 import logging
 import os
+import socket
 import ssl
 import threading
 from typing import Any
@@ -22,6 +23,11 @@ MessageHandler = Callable[[str, str, bool], Awaitable[None]]
 
 MAX_QUEUED = 500
 CONNECT_TIMEOUT = 8
+# MQTT test: paho tries each address in turn (5 s each), so a dead IPv6
+# route costs 5 s before IPv4 is used
+MQTT_TEST_TIMEOUT = 20
+# Like curl: start the next address family if the first has not connected
+HAPPY_EYEBALLS_DELAY = 0.25
 
 
 class Transport(ABC):
@@ -313,30 +319,54 @@ async def async_probe_websocket(
     lines += [f"{name}: {value}" for name, value in (headers or {}).items()]
     request = ("\r\n".join(lines) + "\r\n\r\n").encode()
 
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    phase = "DNS lookup"
+    steps: list[str] = []
+
+    def _elapsed() -> str:
+        return f"{loop.time() - start:.2f}s"
+
     writer: asyncio.StreamWriter | None = None
     try:
         async with asyncio.timeout(timeout):
+            infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            addrs = sorted({info[4][0] for info in infos})
+            steps.append(f"DNS {', '.join(addrs)} after {_elapsed()}")
+            phase = "TCP/TLS connect"
             reader, writer = await asyncio.open_connection(
                 host,
                 port,
                 ssl=ssl_context if tls else None,
                 server_hostname=host if tls else None,
+                happy_eyeballs_delay=HAPPY_EYEBALLS_DELAY,
+                interleave=1,
             )
+            peer = writer.get_extra_info("peername")
+            steps.append(
+                f"connected to {peer[0] if peer else '?'} after {_elapsed()}"
+            )
+            phase = "waiting for HTTP response"
             writer.write(request)
             await writer.drain()
             head = await reader.readuntil(b"\r\n\r\n")
+            steps.append(f"answer after {_elapsed()}")
     except asyncio.LimitOverrunError:
         return "handshake_failed", "response header too long"
     except asyncio.IncompleteReadError as err:
         if not err.partial:
-            return "cannot_connect", "connection closed without HTTP response"
+            return "cannot_connect", _join(
+                steps, "connection closed without HTTP response"
+            )
         head = err.partial
     except TimeoutError:
-        return "cannot_connect", f"no HTTP response within {timeout}s"
+        return "cannot_connect", _join(
+            steps, f"timeout after {timeout}s during {phase}"
+        )
     except ssl.SSLError as err:
-        return "cannot_connect", f"TLS error: {err}"
+        return "cannot_connect", _join(steps, f"TLS error: {err}")
     except OSError as err:
-        return "cannot_connect", f"connection failed: {err}"
+        return "cannot_connect", _join(steps, f"connection failed during {phase}: {err}")
     finally:
         if writer is not None:
             writer.close()
@@ -359,7 +389,12 @@ async def async_probe_websocket(
     detail = status_line.strip()
     if shown:
         detail += " (" + ", ".join(shown) + ")"
-    return classify_upgrade_status(status), detail
+    return classify_upgrade_status(status), _join(steps, detail)
+
+
+def _join(steps: list[str], last: str) -> str:
+    """Timeline of the probe for the log: what worked before it ended."""
+    return "; ".join([*steps, last])
 
 
 async def async_test_connection(
@@ -392,7 +427,7 @@ async def async_test_connection(
                 detail,
             )
             return error
-        _LOGGER.debug("WebSocket upgrade to %s:%s ok: %s", host, port, detail)
+        _LOGGER.info("WebSocket upgrade to %s:%s ok: %s", host, port, detail)
     error = await _async_test_mqtt(
         hass, host, port, tls, username, password, websockets, ws_path, headers
     )
@@ -435,6 +470,7 @@ async def _async_test_mqtt(
 
         def on_connect(_c: Any, _u: Any, _f: Any, rc: Any, _p: Any) -> None:
             if rc.is_failure:
+                _LOGGER.warning("Broker %s:%s refused MQTT login: %s", host, port, rc)
                 text = str(rc).lower()
                 bad_auth = "not authorized" in text or "bad user" in text
                 result["error"] = "invalid_auth" if bad_auth else "cannot_connect"
@@ -446,8 +482,8 @@ async def _async_test_mqtt(
         try:
             client.connect_async(host, port, keepalive=10)
             client.loop_start()
-            if not done.wait(CONNECT_TIMEOUT):
-                result["error"] = "cannot_connect"
+            if not done.wait(MQTT_TEST_TIMEOUT):
+                result["error"] = "timeout"
         except (OSError, ValueError, ssl.SSLError):
             result["error"] = "cannot_connect"
         finally:
@@ -457,4 +493,11 @@ async def _async_test_mqtt(
                 client.loop_stop()
 
     await asyncio.shield(hass.async_add_executor_job(_run))
-    return result.get("error", "cannot_connect")
+    error = result.get("error", "cannot_connect")
+    if error == "timeout":
+        _LOGGER.warning(
+            "MQTT connection to %s:%s: no CONNACK within %ss", host, port,
+            MQTT_TEST_TIMEOUT,
+        )
+        return "cannot_connect"
+    return error
