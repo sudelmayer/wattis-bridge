@@ -59,7 +59,7 @@ from .const import (
     FORMAT_HUB,
     PROTOCOL_WS,
 )
-from .hub import BY_NAME, CONF_MAPPING, combine, migrate_options
+from .hub import BY_NAME, CONF_MAPPING, ENERGY, CounterGuard, combine, migrate_options
 from .logic import (
     CommandError,
     build_alias_map,
@@ -200,6 +200,7 @@ class WattisBridge:
         self.climate_max = float(conf.get(CONF_CLIMATE_MAX, DEFAULT_CLIMATE_MAX))
 
         self._last: dict[str, float] = {}
+        self._guard = CounterGuard()
         self._pending: dict[str, CALLBACK_TYPE] = {}
         self._unsub_cmd: CALLBACK_TYPE | None = None
         self._unsub_state: CALLBACK_TYPE | None = None
@@ -363,13 +364,35 @@ class WattisBridge:
         result = self.item_value(name)
         if result is None:
             return
-        self._last[f"item:{name}"] = time.monotonic()
         value, unit, ts = result
+        if self.items[name].kind == ENERGY and not self._counter_ok(name, value):
+            return
+        self._last[f"item:{name}"] = time.monotonic()
         await self._publish(
             f"{self.base}/{name}",
             {"ts": iso_utc(ts), "value": value, "unit": unit},
             retain=False,
         )
+
+    def _counter_ok(self, name: str, value: float) -> bool:
+        """Meter readings only go up; hold back zeros and drops (see CounterGuard)."""
+        verdict = self._guard.check(name, value, time.time())
+        last = self._guard.last.get(name)
+        if verdict == "zero":
+            _LOGGER.debug("%s: reading %s not sent (zero or less)", name, value)
+        elif verdict == "drop":
+            _LOGGER.warning(
+                "%s: reading fell from %s to %s, not sent until it is back", name, last, value
+            )
+        elif verdict == "held":
+            _LOGGER.debug("%s: reading %s still below %s, not sent", name, value, last)
+        elif verdict == "reset":
+            _LOGGER.warning(
+                "%s: reading stayed below the last one for hours, %s is the new baseline",
+                name,
+                value,
+            )
+        return verdict in ("ok", "reset")
 
     async def _publish_meta(self, entity_id: str, alias: str) -> None:
         """Retained description so a central instance can build entities."""

@@ -964,6 +964,28 @@ async def test_cadence_power_10s_energy_5min(hass: HomeAssistant) -> None:
         await bridge.async_stop()
 
 
+async def test_meter_reading_that_drops_is_not_sent(hass: HomeAssistant) -> None:
+    _set_home(hass)
+    bridge, tr = await start_bridge(hass, make_mapped_entry(HOME_MAPPING))
+    bezug = f"{HUB_BASE}/zaehler_bezug_kwh"
+    try:
+        assert bezug in {t for t, _, _ in published(tr)}
+        tr.sent.clear()
+        hass.states.async_set("sensor.strom_verbrauch_gesamt", "0.0", {"unit_of_measurement": "kWh"})
+        await hass.async_block_till_done()
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=301))
+        await hass.async_block_till_done()
+        await bridge._publish_item("zaehler_bezug_kwh")  # heartbeat path too
+        assert bezug not in {t for t, _, _ in published(tr)}
+        hass.states.async_set("sensor.strom_verbrauch_gesamt", "29474.9", {"unit_of_measurement": "kWh"})
+        await hass.async_block_till_done()
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=602))
+        await hass.async_block_till_done()
+        assert {t: p["value"] for t, p, _ in published(tr)}[bezug] == 29474.9
+    finally:
+        await bridge.async_stop()
+
+
 async def test_migrate_entry_v1_to_v2(hass: HomeAssistant) -> None:
     from custom_components.wattis_bridge import async_migrate_entry
 

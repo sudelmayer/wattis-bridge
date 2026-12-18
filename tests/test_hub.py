@@ -4,6 +4,7 @@ import pytest
 
 from custom_components.wattis_bridge.hub import (
     BY_NAME,
+    CounterGuard,
     ENERGY,
     MEASUREMENTS,
     POWER,
@@ -159,3 +160,25 @@ def test_migrate_options_moves_hub_names_into_mapping() -> None:
     assert new["intervals"] == {"sensor.temp": 30}
     assert new["heartbeat"] == 300
     assert migrate_options(new) == new  # idempotent
+
+
+def test_counter_guard_holds_back_zero_and_drops() -> None:
+    guard = CounterGuard(accept_after=3600)
+    assert guard.check("bezug", 0.0, 0) == "zero"  # never sent, even as first value
+    assert guard.check("bezug", 29474.65, 10) == "ok"
+    assert guard.check("bezug", 0.0, 20) == "zero"  # reader restarts
+    assert guard.check("bezug", 12.0, 30) == "drop"
+    assert guard.check("bezug", 12.0, 40) == "held"
+    assert guard.check("bezug", 29474.64995, 50) == "ok"  # rounding noise is no drop
+    assert guard.last["bezug"] == 29474.65
+    assert guard.check("bezug", 29474.66, 60) == "ok"
+
+
+def test_counter_guard_accepts_new_meter_after_a_while() -> None:
+    guard = CounterGuard(accept_after=3600)
+    assert guard.check("bezug", 29474.0, 0) == "ok"
+    assert guard.check("bezug", 3.0, 100) == "drop"
+    assert guard.check("bezug", 3.1, 3699) == "held"
+    assert guard.check("bezug", 3.2, 3700) == "reset"
+    assert guard.check("bezug", 3.3, 3710) == "ok"
+    assert guard.check("other", 5.0, 3710) == "ok"  # per measurement

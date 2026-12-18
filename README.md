@@ -42,6 +42,7 @@ Die Integration kennt die Messwerte des WattIs-Hubs und schlägt passende Sensor
 - **Mehrere Sensoren in einem Feld werden addiert.** So braucht es keine Template-Sensoren, weder für zwei PV-Eingänge noch für den Hausverbrauch.
 - **Einheiten werden umgerechnet:** Wh, kWh, MWh nach kWh, W, kW nach W. Sensoren ohne Einheit (z. B. Tasmota-SML) gelten als kWh bzw. W. Passt eine Einheit gar nicht (z. B. °C), meldet das Formular einen Fehler.
 - **Ausfälle:** Bei Leistungen zählt ein nicht verfügbarer Sensor als 0 (Wechselrichter nachts aus). Ein Zählerstand wird nur gesendet, wenn alle Quellen verfügbar sind, damit er nie zurückspringt.
+- **Zählerstände fallen nie (ab 0.4.1):** Ein Zählerstand von 0 oder kleiner als der zuletzt gesendete wird nicht gesendet, etwa wenn der Lesekopf neu startet und kurz 0 meldet. Bleibt der Wert sechs Stunden lang niedriger (neuer Zähler), gilt er als neuer Ausgangswert. Beides steht als Warnung im Log.
 - Die Vorschläge entstehen aus Geräteklasse, Einheit, Zählertyp, Hersteller (Hoymiles, OpenDTU, Fronius, SMA, Tasmota, Shelly 3EM u. a.) und Namen. Zwischenstecker, Prognosen, Tages- und Jahreswerte werden ausgelassen.
 - Unter *Konfigurieren* werden nur Messwerte neu vorgeschlagen, die noch nie gesetzt waren. Was man einmal geleert hat, bleibt leer.
 - *Weitere Sensoren* (nur unter Konfigurieren) gehen wie bisher unverändert unter eigenem Namen raus.

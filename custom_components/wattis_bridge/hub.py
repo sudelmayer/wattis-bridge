@@ -368,3 +368,42 @@ def migrate_options(options: Mapping[str, object]) -> dict[str, object]:
     intervals = dict(result.get("intervals") or {})  # type: ignore[arg-type]
     result["intervals"] = {k: v for k, v in intervals.items() if k in rest}
     return result
+
+
+# --- meter readings must not go backwards --------------------------------
+
+COUNTER_TOLERANCE = 0.0001  # kWh: rounding noise, not a drop
+COUNTER_ACCEPT_AFTER = 6 * 3600  # s: a drop that lasts this long is a new meter
+
+
+class CounterGuard:
+    """Holds back meter readings that are lower than the last one sent.
+
+    A meter reader that restarts often reports 0 or nothing useful for a
+    moment; a hub storing that sees the counter fall to 0 and jump back,
+    which breaks every daily or monthly sum. Lower readings are dropped,
+    readings of 0 or less are never sent. If lower readings persist for
+    COUNTER_ACCEPT_AFTER (meter replaced, counter reset), they become the
+    new baseline.
+    """
+
+    def __init__(self, accept_after: float = COUNTER_ACCEPT_AFTER) -> None:
+        self.accept_after = accept_after
+        self.last: dict[str, float] = {}
+        self.drop_since: dict[str, float] = {}
+
+    def check(self, name: str, value: float, now: float) -> str:
+        """'ok' (send), 'zero', 'drop' (first lower reading), 'held' or 'reset'."""
+        if value <= 0:
+            return "zero"
+        last = self.last.get(name)
+        if last is not None and value < last - COUNTER_TOLERANCE:
+            since = self.drop_since.setdefault(name, now)
+            if now - since < self.accept_after:
+                return "drop" if since == now else "held"
+            self.last[name] = value
+            self.drop_since.pop(name, None)
+            return "reset"
+        self.last[name] = max(value, last or value)
+        self.drop_since.pop(name, None)
+        return "ok"
